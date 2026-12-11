@@ -2,46 +2,86 @@ import { useState, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { supabase } from '../lib/supabase';
 import {
-  tempColor, tierLabel, formatDate, parseDate,
+  tempColor, tempInfo, tierLabel, formatDate, parseDate,
   parseThread, getTouchNumber, INGESTION_LABELS,
 } from '../lib/helpers';
 
 const TOUCH_LABELS = ['','Thank-You','Who We Are','Research Value','Check-In','Invitation','The Ask','Follow-Through'];
-const TOUCH_DAYS   = [0, 1, 5, 14, 30, 45, 75, 90];
+const TOUCH_DAYS   = [0, 1, 6, 17, 30, 45, 75, 90];
 
 function taskForContact(c, researchMap) {
   if (c.outreach_window_active && c.outreach_window_expires_at && new Date(c.outreach_window_expires_at) > new Date()) {
     const hrs = Math.max(0, ((new Date(c.outreach_window_expires_at) - new Date()) / 3600000)).toFixed(0);
     return { text: `⚡ News trigger — act within ${hrs}h`, color: '#EF5350', urgent: true };
   }
-  const done = getTouchNumber(parseThread(c.notes_thread));
-  const n = done + 1;
-  if (n > 7) return { text: '180-day review due', color: 'var(--text-muted)', urgent: false };
-  const base = c.encounter_date ? parseDate(c.encounter_date) : new Date(c.created_at || Date.now());
-  const dueMs = base.getTime() + TOUCH_DAYS[n] * 86400000;
+
+  // Prefer live funnel state from DB if available
+  if (c.funnel_status === 'dormant') {
+    return { text: 'Dormant — 60-day silence', color: 'var(--text-muted)', urgent: false };
+  }
+  if (c.funnel_status === 'completed') {
+    return { text: '180-day review due', color: 'var(--text-muted)', urgent: false };
+  }
+  if (c.funnel_status === 'paused') {
+    return { text: 'Paused', color: 'var(--text-muted)', urgent: false };
+  }
+
+  // Use next_touch_at from DB if available; fall back to computed value
+  const touchNum = (c.current_touch || 0) + 1;
+  if (touchNum > 7) return { text: '180-day review due', color: 'var(--text-muted)', urgent: false };
+
+  let dueMs;
+  if (c.next_touch_at) {
+    dueMs = new Date(c.next_touch_at).getTime();
+  } else {
+    const base = c.encounter_date ? parseDate(c.encounter_date) : new Date(c.created_at || Date.now());
+    dueMs = base.getTime() + TOUCH_DAYS[touchNum] * 86400000;
+  }
+
   const daysLeft = Math.round((dueMs - Date.now()) / 86400000);
-  const urgent = daysLeft <= 0;
-  const color = urgent ? '#EF5350' : daysLeft <= 3 ? '#FFB74D' : '#66BB6A';
+  const urgent   = daysLeft <= 0;
+  const color    = urgent ? '#EF5350' : daysLeft <= 3 ? '#FFB74D' : '#66BB6A';
   const research = researchMap[c.id];
+
   return {
-    text: `T${n} · ${TOUCH_LABELS[n]} · ${urgent ? `${Math.abs(daysLeft)}d overdue` : `due ${formatDate(new Date(dueMs))}`}`,
-    color, urgent, n, research,
+    text: `T${touchNum} · ${TOUCH_LABELS[touchNum]} · ${urgent ? `${Math.abs(daysLeft)}d overdue` : `due ${formatDate(new Date(dueMs))}`}`,
+    color, urgent, n: touchNum, research,
   };
 }
 
 function ActionCard({ c, task, isFish, onFishToggle, onDone, onClick }) {
-  const tr = { up: ['↗','#03DAC6'], down: ['↘','#CF6679'], flat: ['→','#666'] }[c.trend] || ['→','#666'];
+  const tr   = { up: ['↗','#03DAC6'], down: ['↘','#CF6679'], flat: ['→','#666'] }[c.trend] || ['→','#666'];
   const temp = Number(c.live_temp ?? c.current_temp ?? 0);
-  const chip = { fontSize:'.52rem', color:'var(--text-muted)', background:'var(--bg-primary)', border:'1px solid var(--border)', padding:'2px 6px', borderRadius:3, fontWeight:700 };
+  const chip = {
+    fontSize:'.52rem', color:'var(--text-muted)', background:'var(--bg-primary)',
+    border:'1px solid var(--border)', padding:'2px 6px', borderRadius:3, fontWeight:700,
+  };
+
+  // DNC / dormant badge
+  const suppressedBadge = c.funnel_status === 'dormant' || c.relationship_status === 'do_not_contact';
+
   return (
-    <div style={{ background: isFish ? 'rgba(3,218,198,.06)' : 'var(--bg-surface)', border: `1px solid ${isFish ? 'rgba(3,218,198,.35)' : 'var(--border)'}`, borderRadius:8, padding:12, marginBottom:8 }}>
+    <div style={{
+      background: isFish ? 'rgba(3,218,198,.06)' : 'var(--bg-surface)',
+      border: `1px solid ${isFish ? 'rgba(3,218,198,.35)' : suppressedBadge ? 'rgba(207,102,121,.3)' : 'var(--border)'}`,
+      borderRadius:8, padding:12, marginBottom:8,
+    }}>
       <div style={{ display:'flex', justifyContent:'space-between', alignItems:'flex-start', gap:10 }}>
         <div style={{ flex:1, minWidth:0 }}>
           <div style={{ display:'flex', alignItems:'center', gap:6, marginBottom:2 }}>
-            <button onClick={e=>{e.stopPropagation();onFishToggle(c.id,!isFish);}}
-              title={isFish?'Remove from Three Fish':'Add to Three Fish'}
-              style={{ background:'none', border:'none', fontSize:'1rem', cursor:'pointer', padding:0, lineHeight:1, opacity: isFish ? 1 : .3 }}>🐟</button>
-            <span style={{ fontWeight:700, fontSize:'.88rem', cursor:'pointer' }} onClick={onClick}>{c.full_name}</span>
+            <button
+              onClick={e => { e.stopPropagation(); onFishToggle(c.id, !isFish); }}
+              title={isFish ? 'Remove from Three Fish' : 'Add to Three Fish'}
+              style={{ background:'none', border:'none', fontSize:'1rem', cursor:'pointer', padding:0, lineHeight:1, opacity: isFish ? 1 : .3 }}
+            >🐟</button>
+            <span style={{ fontWeight:700, fontSize:'.88rem', cursor:'pointer' }} onClick={onClick}>
+              {c.full_name}
+            </span>
+            {c.contact_role && c.contact_role !== 'unknown' && (
+              <span style={{ fontSize:'.5rem', background:'rgba(255,255,255,.06)', border:'1px solid var(--border)', padding:'1px 5px', borderRadius:3, color:'var(--text-muted)', fontWeight:700, textTransform:'uppercase', letterSpacing:'.5px' }}>
+                {c.contact_role.replace('_',' ')}
+              </span>
+            )}
           </div>
           {c.company_node && <div style={{ fontSize:'.72rem', color:'var(--accent-silver)', marginBottom:1 }}>{c.company_node}</div>}
           {c.job_title    && <div style={{ fontSize:'.68rem', color:'var(--text-muted)', marginBottom:6 }}>{c.job_title}</div>}
@@ -55,6 +95,7 @@ function ActionCard({ c, task, isFish, onFishToggle, onDone, onClick }) {
             <span style={chip}>{tierLabel(c.contact_tier)}</span>
             <span style={chip}>{INGESTION_LABELS[c.ingestion_source] || 'CRM'}</span>
             {c.follow_up_at && <span style={chip}>↩ {formatDate(c.follow_up_at)}</span>}
+            {c.is_minor && <span style={{ ...chip, color:'#FFB74D', borderColor:'rgba(255,183,77,.4)' }}>MINOR</span>}
           </div>
         </div>
         <div style={{ display:'flex', flexDirection:'column', alignItems:'flex-end', gap:6, flexShrink:0 }}>
@@ -64,19 +105,19 @@ function ActionCard({ c, task, isFish, onFishToggle, onDone, onClick }) {
           </div>
           <div style={{ display:'flex', gap:5 }}>
             {c.email && (
-              <a href={`mailto:${c.email}`} style={{ background:'var(--bg-elevated)', border:'1px solid var(--border)', borderRadius:5, padding:'5px 9px', fontSize:'.65rem', color:'var(--accent-silver)', textDecoration:'none', fontWeight:700 }} onClick={e=>e.stopPropagation()}>📧</a>
+              <a href={`mailto:${c.email}`} style={{ background:'var(--bg-elevated)', border:'1px solid var(--border)', borderRadius:5, padding:'5px 9px', fontSize:'.65rem', color:'var(--accent-silver)', textDecoration:'none', fontWeight:700 }} onClick={e => e.stopPropagation()}>📧</a>
             )}
             {c.phone && (
-              <a href={`tel:${c.phone}`} style={{ background:'var(--bg-elevated)', border:'1px solid var(--border)', borderRadius:5, padding:'5px 9px', fontSize:'.65rem', color:'var(--accent-silver)', textDecoration:'none', fontWeight:700 }} onClick={e=>e.stopPropagation()}>📞</a>
+              <a href={`tel:${c.phone}`} style={{ background:'var(--bg-elevated)', border:'1px solid var(--border)', borderRadius:5, padding:'5px 9px', fontSize:'.65rem', color:'var(--accent-silver)', textDecoration:'none', fontWeight:700 }} onClick={e => e.stopPropagation()}>📞</a>
             )}
             {c.phone && (
-              <a href={`sms:${c.phone}`} style={{ background:'var(--bg-elevated)', border:'1px solid var(--border)', borderRadius:5, padding:'5px 9px', fontSize:'.65rem', color:'var(--accent-silver)', textDecoration:'none', fontWeight:700 }} onClick={e=>e.stopPropagation()}>💬</a>
+              <a href={`sms:${c.phone}`} style={{ background:'var(--bg-elevated)', border:'1px solid var(--border)', borderRadius:5, padding:'5px 9px', fontSize:'.65rem', color:'var(--accent-silver)', textDecoration:'none', fontWeight:700 }} onClick={e => e.stopPropagation()}>💬</a>
             )}
           </div>
-          <button onClick={e=>{e.stopPropagation();onDone(c.id);}}
-            style={{ background:'rgba(102,187,106,.12)', border:'1px solid rgba(102,187,106,.35)', color:'#66BB6A', borderRadius:5, padding:'4px 10px', fontSize:'.6rem', fontWeight:700, cursor:'pointer', letterSpacing:'.8px', textTransform:'uppercase', fontFamily:'var(--font)' }}>
-            Done ✓
-          </button>
+          <button
+            onClick={e => { e.stopPropagation(); onDone(c.id); }}
+            style={{ background:'rgba(102,187,106,.12)', border:'1px solid rgba(102,187,106,.35)', color:'#66BB6A', borderRadius:5, padding:'4px 10px', fontSize:'.6rem', fontWeight:700, cursor:'pointer', letterSpacing:'.8px', textTransform:'uppercase', fontFamily:'var(--font)' }}
+          >Done ✓</button>
         </div>
       </div>
     </div>
@@ -88,6 +129,7 @@ export default function Dashboard() {
   const [plan,        setPlan]        = useState([]);
   const [extras,      setExtras]      = useState({});
   const [researchMap, setResearchMap] = useState({});
+  const [pending,     setPending]     = useState([]);
   const [loading,     setLoading]     = useState(true);
   const [err,         setErr]         = useState('');
 
@@ -98,7 +140,6 @@ export default function Dashboard() {
     setLoading(true);
     const today = new Date().toISOString().slice(0,10);
 
-    // 1. Today's plan
     const { data: planRows, error: planErr } = await supabase
       .from('daily_plan')
       .select('id, rank, is_fish, done, contact_id')
@@ -108,7 +149,6 @@ export default function Dashboard() {
 
     if (planErr) { setErr(planErr.message); setLoading(false); return; }
 
-    // If plan is empty, run the scorer and reload
     if (!planRows || planRows.length === 0) {
       await supabase.rpc('score_contacts_for_today');
       const { data: planRows2 } = await supabase.from('daily_plan')
@@ -120,32 +160,41 @@ export default function Dashboard() {
     }
 
     setPlan(planRows);
+
+    // Fetch pending_verification contacts (August researching)
+    const todayStart = new Date().toISOString().slice(0, 10) + 'T00:00:00.000Z';
+    const { data: pendingRows } = await supabase
+      .from('platform_contacts')
+      .select('id, full_name, company_node, job_title, created_at, funnel_status')
+      .or(`funnel_status.eq.pending_verification,created_at.gte.${todayStart}`)
+      .neq('full_name', 'AuraLens Heartbeat')
+      .order('created_at', { ascending: false });
+    setPending(pendingRows || []);
+
     await fetchExtrasAndResearch(planRows);
   }, []);
 
   async function fetchExtrasAndResearch(planRows) {
     const ids = planRows.map(r => r.contact_id);
 
-    // 2. Contact details
     const { data: contacts } = await supabase
       .from('platform_contacts')
-      .select('id, full_name, company_node, job_title, email, phone, current_temp, contact_tier, follow_up_at, outreach_window_active, outreach_window_expires_at, notes_thread, ingestion_source, encounter_date, created_at, relationship_status, linkedin_url, instagram_handle')
+      .select([
+        'id, full_name, company_node, job_title, email, phone',
+        'current_temp, contact_tier, follow_up_at, contact_role, is_minor',
+        'outreach_window_active, outreach_window_expires_at',
+        'notes_thread, ingestion_source, encounter_date, created_at',
+        'relationship_status, funnel_status, current_touch, next_touch_at',
+      ].join(', '))
       .in('id', ids);
 
-    // 3. Live temperature trend (simple: compare current_temp to 7 days ago from notes)
     const extrasMap = {};
     (contacts || []).forEach(c => {
-      const thread = parseThread(c.notes_thread);
-      const now = Date.now(); const week = 7*86400000;
-      let recentWeight = 0;
-      thread.forEach(e => {
-        if (new Date(e.timestamp).getTime() > now - week) recentWeight += 1;
-      });
-      extrasMap[c.id] = { ...c, trend: recentWeight > 0 ? 'up' : 'flat', live_temp: Number(c.current_temp || 0) };
+      const tInfo = tempInfo(c);
+      extrasMap[c.id] = { ...c, trend: tInfo.trend, live_temp: tInfo.temp };
     });
     setExtras(extrasMap);
 
-    // 4. Research snippets (most recent news_trigger or outreach_angle per contact)
     const { data: researchRows } = await supabase
       .from('contact_research')
       .select('contact_id, content, research_type, created_at')
@@ -166,7 +215,6 @@ export default function Dashboard() {
   useEffect(() => { loadAll(); }, [loadAll]);
 
   async function toggleFish(contactId, makeFish) {
-    // Can only have 3 fish
     const fishCount = plan.filter(r => r.is_fish).length;
     if (makeFish && fishCount >= 3) return;
     const row = plan.find(r => r.contact_id === contactId);
@@ -189,8 +237,8 @@ export default function Dashboard() {
 
   if (loading) return <div className="spinner" />;
 
-  const fish  = plan.filter(r => r.is_fish);
-  const ten   = plan.filter(r => !r.is_fish);
+  const fish      = plan.filter(r => r.is_fish);
+  const ten       = plan.filter(r => !r.is_fish);
   const fishNeeded = 3 - fish.length;
 
   const renderCard = (row) => {
@@ -212,7 +260,7 @@ export default function Dashboard() {
 
   return (
     <div>
-      {/* ── HEADER ─────────────────────────────────────── */}
+      {/* HEADER */}
       <div style={{ display:'flex', justifyContent:'space-between', alignItems:'flex-start', marginBottom:14 }}>
         <div>
           <div style={{ fontSize:'.6rem', color:'var(--text-muted)', letterSpacing:'2px', textTransform:'uppercase', marginBottom:2 }}>Command Center</div>
@@ -229,28 +277,52 @@ export default function Dashboard() {
         </div>
       )}
 
-      {/* ── ZONE 1: THREE FISH ─────────────────────────── */}
-      <div style={{ marginBottom:4 }}>
+      {/* ZONE 0: PENDING VERIFICATION */}
+      {pending.length > 0 && (
+        <div style={{ marginBottom:14 }}>
+          <div style={{ fontSize:'.62rem', fontWeight:700, color:'#FFB74D', letterSpacing:'2px', textTransform:'uppercase', marginBottom:8 }}>
+            ⏳ Pending Review ({pending.length})
+          </div>
+          {pending.map(c => (
+            <div
+              key={c.id}
+              onClick={() => navigate(`/contact/${c.id}`)}
+              style={{ background:'rgba(255,183,77,.06)', border:'1px solid rgba(255,183,77,.25)', borderRadius:8, padding:'10px 12px', marginBottom:8, cursor:'pointer' }}
+            >
+              <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
+                <div>
+                  <div style={{ fontWeight:700, fontSize:'.85rem', marginBottom:2 }}>{c.full_name}</div>
+                  {c.company_node && <div style={{ fontSize:'.7rem', color:'var(--accent-silver)' }}>{c.company_node}</div>}
+                </div>
+                <div style={{ fontSize:'.55rem', color:'#FFB74D', fontWeight:700, textTransform:'uppercase', letterSpacing:'1px' }}>
+                  August researching →
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* ZONE 1: THREE FISH */}
+      <div style={{ marginBottom:14 }}>
         <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:8 }}>
           <div style={{ fontSize:'.62rem', fontWeight:700, color:'#03DAC6', letterSpacing:'2px', textTransform:'uppercase' }}>
             🐟 Three Fish {fish.length > 0 ? `(${fish.length}/3)` : ''}
           </div>
           {fishNeeded > 0 && (
             <div style={{ fontSize:'.58rem', color:'var(--text-muted)' }}>
-              Tap 🐟 on {fishNeeded} card{fishNeeded>1?'s':''} below to designate
+              Tap 🐟 on {fishNeeded} card{fishNeeded > 1 ? 's' : ''} below
             </div>
           )}
         </div>
         {fish.length === 0 ? (
           <div style={{ padding:'10px 14px', background:'rgba(3,218,198,.05)', border:'1px dashed rgba(3,218,198,.25)', borderRadius:8, fontSize:'.72rem', color:'var(--text-muted)', marginBottom:8 }}>
-            Tap the 🐟 icon on any card to make it one of today's Three Fish.
+            Tap 🐟 on any card to designate today's Three Fish.
           </div>
-        ) : (
-          fish.map(row => renderCard(row))
-        )}
+        ) : fish.map(row => renderCard(row))}
       </div>
 
-      {/* ── ZONE 2: REPLIES OWED ───────────────────────── */}
+      {/* ZONE 2: REPLIES OWED */}
       {plan.some(r => extras[r.contact_id]?.pending_log_confirmation) && (
         <div style={{ marginBottom:14 }}>
           <div style={{ fontSize:'.62rem', fontWeight:700, color:'#EF5350', letterSpacing:'2px', textTransform:'uppercase', marginBottom:8 }}>
@@ -260,7 +332,7 @@ export default function Dashboard() {
         </div>
       )}
 
-      {/* ── ZONE 3-4: TOP TEN ──────────────────────────── */}
+      {/* ZONE 3: TODAY'S TEN */}
       {ten.length > 0 && (
         <div style={{ marginBottom:14 }}>
           <div style={{ fontSize:'.62rem', fontWeight:700, color:'var(--accent-silver)', letterSpacing:'2px', textTransform:'uppercase', marginBottom:8 }}>

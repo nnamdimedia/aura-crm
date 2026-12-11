@@ -20,7 +20,7 @@ export default function Contacts() {
     let q = supabase
       .from('platform_contacts')
       .select('id, full_name, company_node, job_title, current_temp, contact_tier, relationship_status, follow_up_at, email, created_at, encounter_date, notes_thread, ingestion_source')
-      .neq('email', 'system_heartbeat@nmc.internal')
+      .neq('full_name', 'AuraLens Heartbeat')
       .order('current_temp', { ascending: false })
       .limit(200);
 
