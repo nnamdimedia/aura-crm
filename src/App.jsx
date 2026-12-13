@@ -1,22 +1,24 @@
-import { useState, useEffect } from 'react';
+/**
+ * @purpose Root router, Supabase session gate, and persistent mobile shell for AuraCRM.
+ * @invariants Uses HashRouter for GitHub Pages compatibility; preloads secondary routes during browser idle time for zero-lag mobile tab switching.
+ * @touches src/lib/supabase.js, src/views/*, src/styles/theme.css
+ */
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { HashRouter as Router, Routes, Route, NavLink, Navigate, useLocation } from 'react-router-dom';
 import { supabase } from './lib/supabase';
 
-import Login      from './views/Login';
-import Dashboard  from './views/Dashboard';
-import Contacts   from './views/Contacts';
-import Contact    from './views/Contact';
-import Capture    from './views/Capture';
-import Release    from './views/Release';
-import Research   from './views/Research';
+import Login from './views/Login';
+import Dashboard from './views/Dashboard';
 
-const BUILD = '1107-A';
+const Contacts = lazy(() => import('./views/Contacts'));
+const Contact = lazy(() => import('./views/Contact'));
+const Capture = lazy(() => import('./views/Capture'));
+const Release = lazy(() => import('./views/Release'));
+const Research = lazy(() => import('./views/Research'));
 
 function NavBar() {
   const loc = useLocation();
-  const isContact = loc.pathname.startsWith('/contact/');
-
-  if (isContact) return null; // contact detail has its own back nav
+  if (loc.pathname.startsWith('/contact/')) return null;
 
   const items = [
     { to: '/dashboard', icon: '⚡', label: 'Dashboard' },
@@ -28,7 +30,7 @@ function NavBar() {
 
   return (
     <nav className="bottom-nav">
-      {items.map(item => (
+      {items.map((item) => (
         <NavLink
           key={item.to}
           to={item.to}
@@ -48,16 +50,20 @@ function AppHeader({ user, onSignOut }) {
 
   return (
     <header className="app-header">
-      {isContact
-        ? <button className="btn btn-ghost" onClick={() => window.history.back()}>← Back</button>
-        : <span className="brand">ΛURΛ</span>
-      }
-      <div style={{ display:'flex', alignItems:'center', gap:8 }}>
-        <span style={{ fontSize:'.5rem', color:'#555', letterSpacing:'1px', fontWeight:700 }}>BUILD {BUILD}</span>
-        <span style={{ fontSize:'.6rem', color:'var(--text-muted)', fontWeight:700, letterSpacing:'1px' }}>
+      {isContact ? (
+        <button className="btn btn-ghost" onClick={() => window.history.back()}>
+          ← Back
+        </button>
+      ) : (
+        <span className="brand">ΛURΛ</span>
+      )}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        <span style={{ fontSize: '.6rem', color: 'var(--text-muted)', fontWeight: 700, letterSpacing: '1px' }}>
           {user?.email?.split('@')[0]?.toUpperCase()}
         </span>
-        <button className="btn btn-ghost btn-sm" onClick={onSignOut}>EXIT</button>
+        <button className="btn btn-ghost btn-sm" onClick={onSignOut}>
+          EXIT
+        </button>
       </div>
     </header>
   );
@@ -68,21 +74,43 @@ export default function App() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session);
+    supabase.auth.getSession().then(({ data: { session: activeSession } }) => {
+      setSession(activeSession);
       setLoading(false);
     });
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_e, session) => {
-      setSession(session);
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      setSession(nextSession);
     });
     return () => subscription.unsubscribe();
   }, []);
 
-  if (loading) return (
-    <div style={{ display:'flex', justifyContent:'center', alignItems:'center', height:'100vh', background:'#0A0A0A' }}>
-      <div className="spinner" />
-    </div>
-  );
+  // Preload secondary route chunks during browser idle time after login
+  useEffect(() => {
+    if (!session) return;
+    const warmRoutes = () => {
+      import('./views/Contacts');
+      import('./views/Contact');
+      import('./views/Capture');
+      import('./views/Release');
+      import('./views/Research');
+    };
+    if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+      const id = window.requestIdleCallback(warmRoutes, { timeout: 1500 });
+      return () => window.cancelIdleCallback(id);
+    }
+    const timer = setTimeout(warmRoutes, 400);
+    return () => clearTimeout(timer);
+  }, [session]);
+
+  if (loading) {
+    return (
+      <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100vh', background: '#0A0A0A' }}>
+        <div className="spinner" />
+      </div>
+    );
+  }
 
   if (!session) return <Login />;
 
@@ -94,16 +122,18 @@ export default function App() {
     <Router>
       <AppHeader user={session.user} onSignOut={handleSignOut} />
       <main className="app-content">
-        <Routes>
-          <Route path="/"           element={<Navigate to="/dashboard" replace />} />
-          <Route path="/dashboard"  element={<Dashboard />} />
-          <Route path="/contacts"   element={<Contacts />} />
-          <Route path="/contact/:id" element={<Contact />} />
-          <Route path="/capture"    element={<Capture />} />
-          <Route path="/release"    element={<Release />} />
-          <Route path="/research"   element={<Research />} />
-          <Route path="*"           element={<Navigate to="/dashboard" replace />} />
-        </Routes>
+        <Suspense fallback={<div className="spinner" />}>
+          <Routes>
+            <Route path="/"            element={<Navigate to="/dashboard" replace />} />
+            <Route path="/dashboard"   element={<Dashboard />} />
+            <Route path="/contacts"    element={<Contacts />} />
+            <Route path="/contact/:id" element={<Contact />} />
+            <Route path="/capture"     element={<Capture />} />
+            <Route path="/release"     element={<Release />} />
+            <Route path="/research"    element={<Research />} />
+            <Route path="*"            element={<Navigate to="/dashboard" replace />} />
+          </Routes>
+        </Suspense>
       </main>
       <NavBar />
     </Router>
