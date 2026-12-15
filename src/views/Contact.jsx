@@ -1,92 +1,52 @@
-/**
- * @purpose Contact Dossier view with inline full-identity Edit Entry, preventative DELETE confirmation modal, icnnamdi@gmail.com SuperUser AuraStage Estimate hand-off, Day 1/4/10/21 cadence controls, sanitized August research cards, and activity timeline.
- * @invariants Suppresses refresh badge when encounterCount <= 1, opens external links in new tabs, requires typed DELETE before permanent deletion, and mints single-use 5-minute staff_handoff_tokens for AuraStage.
- * @touches platform_contacts, contact_research, funnel_touches, model_releases, pipeline, staff_handoff_tokens
- */
-import { useCallback, useEffect, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useState, useEffect, useRef, useCallback } from 'react';
+import { useParams } from 'react-router-dom';
+import { supabase, SUPABASE_URL } from '../lib/supabase';
 import {
-  INGESTION_LABELS,
+  tempColor,
+  tempLabel,
+  tempInfo,
+  tierFullLabel,
+  relativeDate,
+  formatDate,
+  daysSince,
   appendNote,
-  getRefreshCycles,
-  getTouchNumber,
-  localDateISO,
   must,
   parseThread,
-  relativeDate,
+  EVENT_META,
+  PIPELINE_STAGES,
   stageLabel,
-  tempColor,
-  tempInfo,
-  tempLabel,
-  tierLabel,
+  localDateISO,
+  INGESTION_LABELS,
+  getTouchNumber,
 } from '../lib/helpers';
-import { SUPABASE_URL, supabase } from '../lib/supabase';
 
-const PIPELINE_STAGES = {
-  NMC: {
-    brand_campaign: [
-      'portfolio_introduction',
-      'capability_presentation',
-      'brief_response',
-      'awarded',
-    ],
-    editorial_feature: [
-      'relationship',
-      'story_concept_alignment',
-      'editorial_pitch',
-      'submitted',
-      'published',
-    ],
-    endowment_retainer: [
-      'trust_established',
-      'informal_exploration',
-      'formal_proposal',
-      'retained',
-    ],
-  },
-  NFINITY: {
-    studio_booking: [
-      'awareness',
-      'facility_introduction',
-      'trial_booking',
-      'trial_complete',
-      'recurring_client',
-    ],
-    dry_hire_retainer: [
-      'awareness',
-      'facility_introduction',
-      'retainer_proposal',
-      'contracted',
-    ],
-  },
-};
-
-const TOUCH_SCHEDULE = [
-  { n: 1, days: 1, label: 'Initial Touch' },
-  { n: 2, days: 4, label: 'Follow-Up' },
-  { n: 3, days: 10, label: 'Value Add' },
-  { n: 4, days: 21, label: 'Final Check' },
-];
+function useToast() {
+  const [msg, setMsg] = useState('');
+  const [visible, setVisible] = useState(false);
+  const t = useRef(null);
+  const show = useCallback((m) => {
+    setMsg(m);
+    setVisible(true);
+    if (t.current) clearTimeout(t.current);
+    t.current = setTimeout(() => setVisible(false), 3000);
+  }, []);
+  return { msg, visible, show };
+}
 
 const COMM_OPTIONS = [
+  { key: 'phone',     icon: '📞', label: 'Call',      href: (c) => (c.phone ? `tel:${c.phone}` : null) },
+  { key: 'sms',       icon: '💬', label: 'Text',      href: (c) => (c.phone ? `sms:${c.phone}` : null) },
+  { key: 'email',     icon: '📧', label: 'Email',     href: (c) => (c.email ? `mailto:${c.email}` : null) },
   {
-    key: 'email',
-    icon: '📧',
-    label: 'Email',
-    href: (c) => (c.email ? `mailto:${c.email}` : null),
+    key: 'whatsapp',
+    icon: '🟢',
+    label: 'WhatsApp',
+    href: (c) =>
+      c.whatsapp_number || c.phone
+        ? `https://wa.me/${(c.whatsapp_number || c.phone).replace(/\D/g, '')}`
+        : null,
   },
-  {
-    key: 'text',
-    icon: '💬',
-    label: 'Text',
-    href: (c) => (c.phone ? `sms:${c.phone}` : null),
-  },
-  {
-    key: 'call',
-    icon: '📞',
-    label: 'Call',
-    href: (c) => (c.phone ? `tel:${c.phone}` : null),
-  },
+  { key: 'facetime',  icon: '📱', label: 'FaceTime',  href: (c) => (c.phone ? `facetime:${c.phone}` : null) },
   {
     key: 'linkedin',
     icon: '💼',
@@ -97,163 +57,263 @@ const COMM_OPTIONS = [
           ? c.linkedin_url
           : `https://${c.linkedin_url}`
         : null,
-    external: true,
   },
   {
     key: 'instagram',
     icon: '📸',
-    label: 'IG',
-    href: (c) =>
-      c.instagram_handle
-        ? `https://instagram.com/${c.instagram_handle.replace(/^@/, '')}`
-        : null,
-    external: true,
+    label: 'Instagram',
+    href: (c) => (c.instagram_handle ? `https://ig.me/m/${c.instagram_handle.replace('@', '')}` : null),
   },
 ];
 
 const OUTCOMES = [
-  {
-    key: 'connected_positive',
-    icon: '🔥',
-    label: 'Connected — Positive / Warm',
-    temp: '+15°',
-    noteType: 'meeting',
-  },
-  {
-    key: 'replied_interested',
-    icon: '⚡',
-    label: 'Replied / Engaged',
-    temp: '+10°',
-    noteType: 'response',
-  },
-  {
-    key: 'text_exchange',
-    icon: '💬',
-    label: 'Text / DM Exchange',
-    temp: '+8°',
-    noteType: 'text_exchange',
-  },
-  {
-    key: 'left_voicemail',
-    icon: '📟',
-    label: 'Left Voicemail / Follow-Up',
-    temp: '+5°',
-    noteType: 'voicemail_left',
-  },
+  { key: 'meeting',         label: 'Great Meeting',     icon: '🤝', temp: '+12°' },
+  { key: 'phone_call',      label: 'Good Conversation', icon: '📞', temp: '+10°' },
+  { key: 'positive_signal', label: 'Positive Signal',   icon: '✅', temp: '+6°'  },
+  { key: 'voicemail_left',  label: 'Left Voicemail',    icon: '📱', temp: '+2°'  },
+  { key: 'no_answer',       label: 'No Answer',         icon: '📵', temp: '+1°'  },
 ];
 
-const EVENT_META = {
-  outreach: { emoji: '📤', label: 'Outreach' },
-  initiated_outreach: { emoji: '📤', label: 'Initiated Outreach' },
-  phone_call: { emoji: '📞', label: 'Phone Call' },
-  video_call: { emoji: '🎥', label: 'Video Call' },
-  email_received: { emoji: '📥', label: 'Email Received' },
-  text_exchange: { emoji: '💬', label: 'Text Exchange' },
-  meeting: { emoji: '🤝', label: 'Meeting' },
-  voicemail_left: { emoji: '📟', label: 'Voicemail Left' },
-  no_answer: { emoji: '📵', label: 'No Answer' },
-  response: { emoji: '⚡', label: 'Response' },
-  editorial_pitch: { emoji: '📰', label: 'Editorial Pitch' },
-  daily_task_done: { emoji: '✅', label: 'Command Action Done' },
-  pending_log: { emoji: '⏳', label: 'Logged for Sloane' },
-  deep_dive_utilized: { emoji: '🔬', label: 'Deep Dive Requested' },
-  deep_dive_deferred: { emoji: '⏸️', label: 'Deep Dive Deferred' },
-  decay_refreshed_180d: { emoji: '❄️', label: '180-Day Decay Refreshed' },
-  research_tag: { emoji: '🏷️', label: 'Research Tag' },
-  vetted_promoted: { emoji: '🎯', label: 'Vetted & Promoted' },
-  initial_intake: { emoji: '✨', label: 'Initial Intake' },
-  merged_intake: { emoji: '🔀', label: 'Merged Intake' },
-};
+// Active Acquisition Cadence: Days 1 / 4 / 10 / 21 -> Drip (45 / 90 / 180)
+const TOUCH_SCHEDULE = [
+  { n: 1, label: 'Thank-You & Intro',    days: 1,   ch: 'email' },
+  { n: 2, label: 'Value & Positioning',  days: 4,   ch: 'email' },
+  { n: 3, label: 'Research Insight',     days: 10,  ch: 'email' },
+  { n: 4, label: 'Direct Proposal / Ask',days: 21,  ch: 'email' },
+  { n: 5, label: 'Drip Check-In',        days: 45,  ch: 'email' },
+  { n: 6, label: 'Quarterly Touch',      days: 90,  ch: 'email' },
+  { n: 7, label: '180-Day Review',       days: 180, ch: 'email' },
+];
 
-function sanitizeResearchText(raw) {
-  if (!raw) return '';
-  return String(raw)
-    .replace(/with the caveat that this identification is unconfirmed[.,;:]*/gi, '')
-    .replace(/another account says[.,;:]*/gi, '')
-    .replace(/research incomplete\s*[—-]\s*model stopped early\.?/gi, '')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+const SECTION_DEFS = [
+  { key: 'PERSON',   label: 'Person'                 },
+  { key: 'COMPANY',  label: 'Company'                },
+  { key: 'OUTREACH', label: 'Outreach Angles'        },
+  { key: 'VERIFY',   label: 'Verify Before Outreach' },
+];
+
+function toTitleCase(str) {
+  return str.replace(/(^|\s|-)\S/g, (x) => x.toUpperCase());
 }
 
-function getFunnelNext(contact, funnelTouches) {
-  if (!contact || contact.relationship_status !== 'active') return null;
-  const nextScheduled = (funnelTouches || []).find((t) => t.status === 'scheduled');
-  if (nextScheduled) {
-    const dueIso = nextScheduled.scheduled_for || contact.follow_up_at;
-    const isOverdue = Boolean(dueIso && dueIso.slice(0, 10) <= localDateISO());
-    return {
-      urgent: isOverdue,
-      color: isOverdue ? '#EF5350' : '#03DAC6',
-      label: `Touch ${nextScheduled.touch_number} (Day ${
-        TOUCH_SCHEDULE[nextScheduled.touch_number - 1]?.days || nextScheduled.touch_number
-      })${dueIso ? ` · ${dueIso.slice(0, 10)}` : ''}`,
-    };
+function parseAugustSections(content, researchType = 'person') {
+  const sections = {};
+  let currentKey = null;
+  let buffer = [];
+
+  for (const raw of content.split('\n')) {
+    const line = raw.trim();
+    const match = line.match(/^##(\w+)##$/);
+    if (match) {
+      if (currentKey) sections[currentKey] = buffer;
+      currentKey = match[1];
+      buffer = [];
+    } else if (currentKey && line) {
+      buffer.push(line);
+    }
   }
-  if (contact.follow_up_at) {
-    const isOverdue = contact.follow_up_at.slice(0, 10) <= localDateISO();
-    return {
-      urgent: isOverdue,
-      color: isOverdue ? '#EF5350' : '#03DAC6',
-      label: `Follow-Up · ${contact.follow_up_at.slice(0, 10)}`,
+  if (currentKey) sections[currentKey] = buffer;
+
+  if (Object.keys(sections).length === 0 && content.trim()) {
+    const typeMap = {
+      person: 'PERSON',
+      company: 'COMPANY',
+      outreach_angle: 'OUTREACH',
+      news_trigger: 'VERIFY',
     };
+    const key = typeMap[researchType] || 'PERSON';
+    sections[key] = content.split('\n').filter((l) => l.trim());
   }
-  return null;
+
+  return sections;
+}
+
+function ResearchBullet({ line, onAngleTap }) {
+  const raw = line.replace(/^[•\-]\s*/, '').replace(/\*\*/g, '');
+  const colonIdx = raw.indexOf(':');
+  const hasLabel =
+    colonIdx > 0 &&
+    colonIdx < 40 &&
+    !/https?:/.test(raw.slice(0, colonIdx)) &&
+    !/\//.test(raw.slice(0, colonIdx)) &&
+    /^[A-Z]/.test(raw.slice(0, colonIdx).trim());
+  const label = hasLabel ? raw.slice(0, colonIdx) : null;
+  const body = hasLabel ? raw.slice(colonIdx + 1).trim() : raw;
+
+  const tokens = [];
+  const tokenRegex = /(\[https?:\/\/[^\]]+\])/g;
+  let last = 0;
+  let m;
+  while ((m = tokenRegex.exec(body)) !== null) {
+    if (m.index > last) tokens.push({ type: 'text', value: body.slice(last, m.index) });
+    tokens.push({ type: 'link', value: m[1].slice(1, -1) });
+    last = m.index + m[0].length;
+  }
+  if (last < body.length) tokens.push({ type: 'text', value: body.slice(last) });
+
+  return (
+    <div
+      onClick={onAngleTap ? () => onAngleTap(body) : undefined}
+      style={{
+        display: 'flex',
+        gap: 6,
+        marginBottom: 5,
+        alignItems: 'flex-start',
+        cursor: onAngleTap ? 'pointer' : 'default',
+        borderRadius: 4,
+        padding: onAngleTap ? '2px 4px' : 0,
+        background: onAngleTap ? 'rgba(255,255,255,.02)' : 'transparent',
+      }}
+    >
+      <span style={{ color: 'var(--text-muted)', fontSize: '.7rem', marginTop: 1, flexShrink: 0 }}>•</span>
+      <span style={{ fontSize: '.72rem', lineHeight: 1.55, flex: 1 }}>
+        {label && (
+          <span style={{ color: 'var(--accent-silver)', fontWeight: 700 }}>{toTitleCase(label)}: </span>
+        )}
+        {tokens.map((t, i) => {
+          if (t.type === 'text') {
+            return (
+              <span key={i} style={{ color: 'var(--text-muted)' }}>
+                {t.value.charAt(0).toUpperCase() + t.value.slice(1)}
+              </span>
+            );
+          }
+          if (t.type === 'link') {
+            const domain = t.value.replace(/^https?:\/\/(www\.)?/, '').split('/')[0];
+            return (
+              <a
+                key={i}
+                href={t.value}
+                target="_blank"
+                rel="noreferrer"
+                style={{
+                  color: 'var(--accent-green)',
+                  textDecoration: 'none',
+                  marginLeft: 4,
+                  fontSize: '.62rem',
+                  fontWeight: 700,
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                🔗 {domain}
+              </a>
+            );
+          }
+          return null;
+        })}
+        {onAngleTap && (
+          <span style={{ fontSize: '.5rem', color: 'var(--text-muted)', marginLeft: 6 }}>tap to use</span>
+        )}
+      </span>
+    </div>
+  );
 }
 
 function AugustResearchCard({ entry, isMostRecent, globalExpand, onAngleTap, onDelete }) {
-  const [expanded, setExpanded] = useState(isMostRecent);
+  const isAugust =
+    entry.author === 'August' ||
+    entry.author === 'august_automated' ||
+    entry.author === 'August (Cached)';
+  const sections = parseAugustSections(entry.content, entry.research_type);
+  const hasDelimiters = Object.keys(sections).some((k) => ['PERSON', 'COMPANY', 'OUTREACH'].includes(k));
 
+  const [cardExpanded, setCardExpanded] = useState(isMostRecent);
   useEffect(() => {
-    setExpanded(Boolean(globalExpand));
+    setCardExpanded(globalExpand);
   }, [globalExpand]);
 
-  const cleanedContent = sanitizeResearchText(entry.content);
-  if (!cleanedContent) return null;
+  const [sectionOpen, setSectionOpen] = useState({ PERSON: true, COMPANY: true, OUTREACH: true });
 
-  const isAngle = entry.research_type === 'outreach_angle' || entry.research_type === 'pitch_content';
+  const toggleCard = () => {
+    setCardExpanded((e) => {
+      if (!e) setSectionOpen({ PERSON: true, COMPANY: true, OUTREACH: true });
+      return !e;
+    });
+  };
+
+  const toggleSection = (key) => setSectionOpen((prev) => ({ ...prev, [key]: !prev[key] }));
+
+  const preview = (key) => {
+    const lines = sections[key];
+    if (!lines || lines.length === 0) return [];
+    const text = lines[0]
+      .replace(/^[•\-]\s*/, '')
+      .replace(/\*\*/g, '')
+      .replace(/\[https?:\/\/[^\]]+\]/g, '')
+      .trim();
+    if (text.length <= 60) return [text];
+    return [text.slice(0, 60) + '…', text.slice(60, 120) + (text.length > 120 ? '…' : '')];
+  };
+
+  const labelStyle = {
+    fontSize: '.55rem',
+    fontWeight: 700,
+    color: 'var(--accent-silver)',
+    letterSpacing: '2px',
+    textTransform: 'uppercase',
+  };
 
   return (
     <div
       style={{
-        marginBottom: 8,
-        padding: '10px 12px',
-        background: 'var(--bg-primary)',
+        marginBottom: 10,
+        opacity: entry.is_current ? 1 : 0.6,
         border: '1px solid var(--border-light)',
-        borderRadius: 6,
+        borderRadius: 7,
+        overflow: 'hidden',
       }}
     >
       <div
+        onClick={toggleCard}
         style={{
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
-          gap: 8,
+          padding: '8px 10px',
           cursor: 'pointer',
+          background: 'var(--bg-primary)',
         }}
-        onClick={() => setExpanded((prev) => !prev)}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-          <span
-            style={{
-              fontSize: '.58rem',
-              fontWeight: 700,
-              letterSpacing: '1px',
-              textTransform: 'uppercase',
-              color: isAngle ? '#03DAC6' : 'var(--accent-silver)',
-            }}
-          >
-            {(entry.research_type || 'intel').replace(/_/g, ' ')}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 }}>
+          {isAugust && (
+            <span
+              style={{
+                fontSize: '.5rem',
+                background: 'rgba(255,183,77,.15)',
+                color: '#FFB74D',
+                border: '1px solid rgba(255,183,77,.3)',
+                padding: '1px 5px',
+                borderRadius: 3,
+                fontWeight: 700,
+                flexShrink: 0,
+              }}
+            >
+              AUTO
+            </span>
+          )}
+          <span style={{ fontSize: '.55rem', color: 'var(--text-muted)', flexShrink: 0 }}>
+            {isAugust ? entry.author : entry.author} · {relativeDate(entry.created_at)}
           </span>
-          <span style={{ fontSize: '.55rem', color: 'var(--text-muted)' }}>
-            · {relativeDate(entry.created_at)}
-          </span>
+          {isMostRecent && (
+            <span
+              style={{
+                fontSize: '.48rem',
+                background: 'rgba(3,218,198,.12)',
+                color: '#03DAC6',
+                border: '1px solid rgba(3,218,198,.3)',
+                padding: '1px 5px',
+                borderRadius: 3,
+                fontWeight: 700,
+                flexShrink: 0,
+              }}
+            >
+              CURRENT
+            </span>
+          )}
         </div>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          {typeof onDelete === 'function' && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          {onDelete && (
             <button
-              type="button"
-              title="Remove research entry"
               onClick={(e) => {
                 e.stopPropagation();
                 onDelete(entry.id);
@@ -261,42 +321,90 @@ function AugustResearchCard({ entry, isMostRecent, globalExpand, onAngleTap, onD
               style={{
                 background: 'none',
                 border: 'none',
-                color: 'var(--text-muted)',
+                color: '#CF6679',
                 cursor: 'pointer',
-                fontSize: '.65rem',
-                padding: 0,
+                fontSize: '.6rem',
+                fontWeight: 700,
+                padding: '0 4px',
+                fontFamily: 'var(--font)',
               }}
             >
               ✕
             </button>
           )}
-          <span style={{ fontSize: '.6rem', color: 'var(--text-muted)' }}>
-            {expanded ? '▾' : '▸'}
+          <span style={{ fontSize: '.6rem', color: 'var(--text-muted)', fontWeight: 700 }}>
+            {cardExpanded ? '▾' : '▸'}
           </span>
         </div>
       </div>
 
-      {expanded && (
-        <div style={{ marginTop: 8 }}>
-          <div
-            style={{
-              fontSize: '.74rem',
-              color: 'var(--text-main)',
-              lineHeight: 1.55,
-              whiteSpace: 'pre-wrap',
-            }}
-          >
-            {cleanedContent}
-          </div>
-          {isAngle && typeof onAngleTap === 'function' && (
-            <button
-              type="button"
-              className="btn btn-outline-green btn-sm"
-              style={{ marginTop: 8, fontSize: '.6rem' }}
-              onClick={() => onAngleTap(cleanedContent)}
-            >
-              Use Angle →
-            </button>
+      {!cardExpanded && hasDelimiters && (
+        <div style={{ padding: '4px 10px 8px 10px', borderTop: '1px solid var(--border-light)' }}>
+          {SECTION_DEFS.filter((d) => d.key !== 'VERIFY').map((def) => {
+            const lines = preview(def.key);
+            if (!lines.length) return null;
+            return (
+              <div key={def.key} style={{ marginTop: 5 }}>
+                <div style={{ fontSize: '.5rem', fontWeight: 700, color: 'var(--accent-silver)', letterSpacing: '1.5px', textTransform: 'uppercase', marginBottom: 2 }}>
+                  {def.label}
+                </div>
+                {lines.map((l, i) => (
+                  <div key={i} style={{ fontSize: '.55rem', color: 'var(--text-muted)', lineHeight: 1.4, paddingLeft: 8 }}>
+                    {l}
+                  </div>
+                ))}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {cardExpanded && (
+        <div style={{ padding: '8px 10px' }}>
+          {hasDelimiters ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {SECTION_DEFS.map((def) => {
+                const lines = sections[def.key];
+                if (!lines || lines.length === 0) return null;
+                const open = sectionOpen[def.key];
+                return (
+                  <div key={def.key}>
+                    <div
+                      onClick={() => toggleSection(def.key)}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'baseline',
+                        cursor: 'pointer',
+                        marginBottom: open ? 5 : 0,
+                      }}
+                    >
+                      <span style={labelStyle}>{def.label}</span>
+                      {!open && (
+                        <span style={{ fontSize: '.55rem', color: 'var(--text-muted)', marginLeft: 8, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {preview(def.key)[0] || ''}
+                        </span>
+                      )}
+                      <span style={{ fontSize: '.55rem', color: 'var(--text-muted)', fontWeight: 700, marginLeft: 6, flexShrink: 0 }}>
+                        {open ? '▾' : '▸'}
+                      </span>
+                    </div>
+                    {open &&
+                      lines.map((line, i) => (
+                        <ResearchBullet
+                          key={i}
+                          line={line}
+                          onAngleTap={def.key === 'OUTREACH' ? onAngleTap : undefined}
+                        />
+                      ))}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div style={{ fontSize: '.72rem', color: 'var(--accent-silver)', lineHeight: 1.55, whiteSpace: 'pre-wrap' }}>
+              {entry.content}
+            </div>
           )}
         </div>
       )}
@@ -306,7 +414,7 @@ function AugustResearchCard({ entry, isMostRecent, globalExpand, onAngleTap, onD
 
 export default function Contact() {
   const { id } = useParams();
-  const navigate = useNavigate();
+  const toast = useToast();
 
   const [contact, setContact] = useState(null);
   const [notes, setNotes] = useState([]);
@@ -315,29 +423,8 @@ export default function Contact() {
   const [research, setResearch] = useState([]);
   const [funnelTouches, setFunnelTouches] = useState([]);
   const [loading, setLoading] = useState(true);
-
   const [editMode, setEditMode] = useState(false);
-  const [editFields, setEditFields] = useState({
-    full_name: '',
-    company_node: '',
-    job_title: '',
-    email: '',
-    phone: '',
-    linkedin_url: '',
-    instagram_handle: '',
-    ecosystem_target: 'NMC',
-    next_action: '',
-    follow_up_at: '',
-    relationship_status: 'active',
-    contact_tier: '2',
-    connection_rationale: '',
-  });
-
-  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
-  const [deleteConfirmText, setDeleteConfirmText] = useState('');
-  const [deletingEntry, setDeletingEntry] = useState(false);
-  const [launchingEstimate, setLaunchingEstimate] = useState(false);
-
+  const [editFields, setEditFields] = useState({});
   const [returnPrompt, setReturnPrompt] = useState(false);
   const [pendingComm, setPendingComm] = useState(null);
   const [outcomeSheet, setOutcomeSheet] = useState(false);
@@ -354,7 +441,6 @@ export default function Contact() {
   const [advancingTouch, setAdvancingTouch] = useState(false);
   const [anglePopup, setAnglePopup] = useState(null);
   const [composeOptions, setComposeOptions] = useState(false);
-
   const [funnelOpen, setFunnelOpen] = useState(false);
   const [crmOpen, setCrmOpen] = useState(false);
   const [pipelineOpen, setPipelineOpen] = useState(false);
@@ -363,48 +449,17 @@ export default function Contact() {
   const [releasesOpen, setReleasesOpen] = useState(false);
   const [activityOpen, setActivityOpen] = useState(false);
 
-  const [toastState, setToastState] = useState({ visible: false, msg: '' });
-
-  const showToast = useCallback((msg) => {
-    setToastState({ visible: true, msg });
-    setTimeout(() => {
-      setToastState((prev) => (prev.msg === msg ? { visible: false, msg: '' } : prev));
-    }, 2800);
-  }, []);
-
-  const attempt = useCallback(
-    async (_label, fn) => {
-      try {
-        await fn();
-        return true;
-      } catch (err) {
-        showToast(err?.message || 'Action failed');
-        return false;
-      }
-    },
-    [showToast]
-  );
-
   const loadContact = useCallback(async () => {
     const [{ data: c }, { data: res }, { data: touches }] = await Promise.all([
       supabase.from('platform_contacts').select('*').eq('id', id).single(),
-      supabase
-        .from('contact_research')
-        .select('*')
-        .eq('contact_id', id)
-        .order('created_at', { ascending: false }),
-      supabase
-        .from('funnel_touches')
-        .select('*')
-        .eq('contact_id', id)
-        .order('touch_number', { ascending: true }),
+      supabase.from('contact_research').select('*').eq('contact_id', id).order('created_at', { ascending: false }),
+      supabase.from('funnel_touches').select('*').eq('contact_id', id).order('touch_number', { ascending: true }),
     ]);
 
     if (!c) {
       setLoading(false);
       return;
     }
-
     setContact(c);
     setResearch(res || []);
     setFunnelTouches(touches || []);
@@ -412,31 +467,19 @@ export default function Contact() {
     if (c.email) {
       const { data: relRows } = await supabase
         .from('model_releases')
-        .select(
-          'id,first_name,last_name,classification,signing_date,status,ai_addendum_signed,ai_rights_deferred,is_minor,created_at'
-        )
+        .select('id,first_name,last_name,classification,signing_date,status,ai_addendum_signed,ai_rights_deferred,is_minor,created_at')
         .eq('email', c.email)
         .order('created_at', { ascending: false });
       setReleases(relRows || []);
-    } else {
-      setReleases([]);
     }
 
     const thread = parseThread(c.notes_thread);
     setNotes(thread.slice().reverse());
     setEditFields({
-      full_name: c.full_name || '',
-      company_node: c.company_node || '',
-      job_title: c.job_title || '',
-      email: c.email || '',
-      phone: c.phone || '',
-      linkedin_url: c.linkedin_url || '',
-      instagram_handle: c.instagram_handle || '',
-      ecosystem_target: c.ecosystem_target || 'NMC',
-      next_action: c.next_action || '',
-      follow_up_at: c.follow_up_at ? String(c.follow_up_at).slice(0, 10) : localDateISO(),
-      relationship_status: c.relationship_status || 'active',
-      contact_tier: String(c.contact_tier || 2),
+      next_action:          c.next_action || '',
+      follow_up_at:         c.follow_up_at || localDateISO(),
+      relationship_status:  c.relationship_status || 'active',
+      contact_tier:         c.contact_tier || 4,
       connection_rationale: c.connection_rationale || '',
     });
 
@@ -453,86 +496,135 @@ export default function Contact() {
     loadContact();
     const ch = supabase
       .channel(`contact-${id}`)
-      .on(
-        'postgres_changes',
-        { event: 'UPDATE', schema: 'public', table: 'platform_contacts', filter: `id=eq.${id}` },
-        loadContact
-      )
-      .on(
-        'postgres_changes',
-        { event: 'INSERT', schema: 'public', table: 'contact_research', filter: `contact_id=eq.${id}` },
-        loadContact
-      )
+      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'platform_contacts', filter: `id=eq.${id}` }, loadContact)
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'contact_research', filter: `contact_id=eq.${id}` }, loadContact)
       .subscribe();
     return () => supabase.removeChannel(ch);
   }, [id, loadContact]);
 
   useEffect(() => {
     const handler = () => {
-      if (document.visibilityState === 'visible' && pendingComm) {
-        setReturnPrompt(true);
-      }
+      if (document.visibilityState === 'visible' && pendingComm) setReturnPrompt(true);
     };
     document.addEventListener('visibilitychange', handler);
     return () => document.removeEventListener('visibilitychange', handler);
   }, [pendingComm]);
 
-  function startEditing() {
+  function openAuraStageEstimate() {
     if (!contact) return;
-    setEditFields({
-      full_name: contact.full_name || '',
-      company_node: contact.company_node || '',
-      job_title: contact.job_title || '',
-      email: contact.email || '',
-      phone: contact.phone || '',
-      linkedin_url: contact.linkedin_url || '',
-      instagram_handle: contact.instagram_handle || '',
-      ecosystem_target: contact.ecosystem_target || 'NMC',
-      next_action: contact.next_action || '',
-      follow_up_at: contact.follow_up_at
-        ? String(contact.follow_up_at).slice(0, 10)
-        : localDateISO(),
-      relationship_status: contact.relationship_status || 'active',
-      contact_tier: String(contact.contact_tier || 2),
-      connection_rationale: contact.connection_rationale || '',
+    const baseOrigin =
+      contact.ecosystem_target === 'NFINITY'
+        ? 'https://book.nfinitystudios.com'
+        : 'https://portal.charlesnnamdi.com';
+    const params = new URLSearchParams({
+      view:       'estimate',
+      contact_id: contact.id,
+      name:       contact.full_name || '',
+      email:      contact.email || '',
+      phone:      contact.phone || '',
+      company:    contact.company_node || '',
     });
-    setCrmOpen(true);
-    setEditMode(true);
+    window.open(`${baseOrigin}/operations?${params.toString()}`, '_blank', 'noopener,noreferrer');
   }
 
-  function initiateComm(opt) {
-    const url = opt.href(contact);
-    if (!url) return;
-    setPendingComm(opt.key);
-    if (opt.external) {
-      window.open(url, '_blank', 'noopener,noreferrer');
-    } else {
-      window.location.href = url;
+  function getFunnelNext(c, touches) {
+    if (!c) return null;
+
+    if (c.outreach_window_active && c.outreach_window_expires_at && new Date(c.outreach_window_expires_at) > new Date()) {
+      const hrs = ((new Date(c.outreach_window_expires_at) - new Date()) / 3600000).toFixed(0);
+      return { label: `⚡ News trigger — act within ${hrs}h`, color: '#EF5350', urgent: true };
+    }
+
+    if (c.funnel_status === 'dormant') {
+      return { label: 'Dormant — Re-engage or review in Frozen/Archive.', color: 'var(--text-muted)', urgent: false };
+    }
+    if (c.funnel_status === 'completed') {
+      return { label: `180-day review · ${formatDate(c.review_at)}`, color: 'var(--text-muted)', urgent: false };
+    }
+    if (c.funnel_status === 'paused') {
+      return { label: 'Funnel paused', color: 'var(--text-muted)', urgent: false };
+    }
+    if (c.funnel_status === 'dnc') {
+      return { label: 'Do Not Contact', color: '#CF6679', urgent: false };
+    }
+
+    const nextTouch = touches.find((t) => t.status === 'scheduled');
+    if (!nextTouch) {
+      const nextNum = (c.current_touch || 0) + 1;
+      const cfg = TOUCH_SCHEDULE.find((s) => s.n === nextNum);
+      if (!cfg) return { label: 'Cadence complete — 180d review window', color: 'var(--text-muted)', urgent: false };
+      const baseDate = new Date(c.encounter_date || c.created_at || Date.now());
+      const dueMs = baseDate.getTime() + cfg.days * 86400000;
+      const daysLeft = Math.round((dueMs - Date.now()) / 86400000);
+      const urgent = daysLeft <= 0;
+      return {
+        label: `T${cfg.n} · ${cfg.label} · ${urgent ? `${Math.abs(daysLeft)}d overdue` : `due ${formatDate(new Date(dueMs))}`}`,
+        color: urgent ? '#EF5350' : daysLeft <= 2 ? '#FFB74D' : 'var(--accent-green)',
+        daysLeft,
+        urgent,
+      };
+    }
+
+    const cfg = TOUCH_SCHEDULE.find((s) => s.n === nextTouch.touch_number);
+    const dueMs = new Date(nextTouch.scheduled_at).getTime();
+    const daysLeft = Math.round((dueMs - Date.now()) / 86400000);
+    const urgent = daysLeft <= 0;
+
+    return {
+      label: `T${nextTouch.touch_number} · ${cfg?.label || ''} · ${
+        urgent ? `${Math.abs(daysLeft)}d overdue` : `due ${formatDate(new Date(dueMs))}`
+      }`,
+      color: urgent ? '#EF5350' : daysLeft <= 2 ? '#FFB74D' : 'var(--accent-green)',
+      touch: nextTouch,
+      daysLeft,
+      urgent,
+    };
+  }
+
+  async function attempt(label, fn) {
+    try {
+      await fn();
+      return true;
+    } catch (e) {
+      toast.show(`${label} failed: ${e.message || e}`);
+      return false;
     }
   }
 
-  async function logOutcome(outcomeKey) {
-    const item = OUTCOMES.find((o) => o.key === outcomeKey) || OUTCOMES[0];
-    setOutcomeSheet(false);
-    const ok = await attempt('Logging outcome', async () => {
+  async function initiateComm(opt) {
+    const href = opt.href(contact);
+    if (!href) {
+      toast.show('No contact info for this channel');
+      return;
+    }
+    if (contact.is_minor && contact.minor_direct_block) {
+      toast.show('Direct contact blocked — route through guardian');
+      return;
+    }
+
+    setPendingComm(opt);
+    await attempt('Logging', async () => {
       await appendNote(id, {
-        type: item.noteType,
-        note: `${item.label} (${item.temp}) via ${pendingComm || 'direct outreach'}.`,
+        type: 'initiated_outreach',
+        note: `Initiated ${opt.label} via AuraCRM`,
         author: 'Charles Nnamdi',
       });
-      await must(
-        supabase
-          .from('platform_contacts')
-          .update({
-            pending_log_confirmation: false,
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', id)
-      );
+      await must(supabase.from('platform_contacts').update({ pending_log_confirmation: true }).eq('id', id));
+    });
+    window.location.href = href;
+  }
+
+  async function logOutcome(key) {
+    setOutcomeSheet(false);
+    setReturnPrompt(false);
+    const label = OUTCOMES.find((o) => o.key === key)?.label || key;
+    const ok = await attempt('Logging', async () => {
+      await appendNote(id, { type: key, note: `${label} logged from AuraCRM.`, author: 'Charles Nnamdi' });
+      await must(supabase.from('platform_contacts').update({ pending_log_confirmation: false }).eq('id', id));
     });
     setPendingComm(null);
     if (ok) {
-      showToast(`${item.label} logged ✓`);
+      toast.show('Logged ✓');
       loadContact();
     }
   }
@@ -540,21 +632,12 @@ export default function Contact() {
   async function logNoAnswer() {
     setReturnPrompt(false);
     const ok = await attempt('Logging', async () => {
-      await appendNote(id, {
-        type: 'no_answer',
-        note: 'No answer.',
-        author: 'Charles Nnamdi',
-      });
-      await must(
-        supabase
-          .from('platform_contacts')
-          .update({ pending_log_confirmation: false })
-          .eq('id', id)
-      );
+      await appendNote(id, { type: 'no_answer', note: 'No answer.', author: 'Charles Nnamdi' });
+      await must(supabase.from('platform_contacts').update({ pending_log_confirmation: false }).eq('id', id));
     });
     setPendingComm(null);
     if (ok) {
-      showToast('No answer logged');
+      toast.show('No answer logged');
       loadContact();
     }
   }
@@ -571,19 +654,14 @@ export default function Contact() {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${session?.access_token}`,
         },
-        body: JSON.stringify({
-          action: 'advance',
-          contact_id: id,
-          touch_number: touchNumber,
-          outcome,
-        }),
+        body: JSON.stringify({ action: 'advance', contact_id: id, touch_number: touchNumber, outcome }),
       });
       const data = await res.json();
       if (!data.success) throw new Error(data.error || 'Advance failed');
-      showToast(`T${touchNumber} marked ${outcome} ✓`);
+      toast.show(`T${touchNumber} marked ${outcome} ✓`);
       loadContact();
     } catch (e) {
-      showToast(`Funnel advance failed: ${e.message}`);
+      toast.show(`Funnel advance failed: ${e.message}`);
     }
     setAdvancingTouch(false);
   }
@@ -601,103 +679,30 @@ export default function Contact() {
     if (!ok) return;
     setRelayText('');
     setSloaneRelay(false);
-    showToast('Sent to Sloane ✓');
+    toast.show('Sent to Sloane ✓');
     loadContact();
   }
 
   async function saveEdits() {
-    if (!editFields.full_name.trim()) {
-      showToast('Full name is required');
-      return;
-    }
     const ok = await attempt('Saving', () =>
       must(
         supabase
           .from('platform_contacts')
           .update({
-            full_name: editFields.full_name.trim(),
-            company_node: editFields.company_node.trim() || null,
-            job_title: editFields.job_title.trim() || null,
-            email: editFields.email.trim().toLowerCase() || null,
-            phone: editFields.phone.trim() || null,
-            linkedin_url: editFields.linkedin_url.trim() || null,
-            instagram_handle: editFields.instagram_handle.trim() || null,
-            ecosystem_target: editFields.ecosystem_target || 'NMC',
-            next_action: editFields.next_action,
-            follow_up_at: editFields.follow_up_at || null,
-            relationship_status: editFields.relationship_status,
-            contact_tier: parseInt(editFields.contact_tier, 10) || 2,
+            next_action:          editFields.next_action,
+            follow_up_at:         editFields.follow_up_at,
+            relationship_status:  editFields.relationship_status,
+            contact_tier:         parseInt(editFields.contact_tier),
             connection_rationale: editFields.connection_rationale,
-            updated_at: new Date().toISOString(),
+            updated_at:           new Date().toISOString(),
           })
           .eq('id', id)
       )
     );
     if (!ok) return;
     setEditMode(false);
-    showToast('Entry saved ✓');
+    toast.show('Saved ✓');
     loadContact();
-  }
-
-  async function handlePermanentDelete() {
-    if (deleteConfirmText.trim() !== 'DELETE') return;
-    setDeletingEntry(true);
-    const ok = await attempt('Deleting', () =>
-      must(supabase.from('platform_contacts').delete().eq('id', id))
-    );
-    setDeletingEntry(false);
-    if (ok) {
-      navigate('/contacts');
-    }
-  }
-
-  async function openAuraStageEstimate() {
-    if (!contact) return;
-    setLaunchingEstimate(true);
-    const targetBrand = contact.ecosystem_target === 'NFINITY' ? 'nfinity' : 'nmc';
-    const baseOrigin =
-      targetBrand === 'nfinity'
-        ? 'https://book.nfinitystudios.com'
-        : 'https://portal.charlesnnamdi.com';
-
-    try {
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
-      const staffEmail = session?.user?.email || 'icnnamdi@gmail.com';
-
-      const { data: handoff, error } = await supabase
-        .from('staff_handoff_tokens')
-        .insert({
-          staff_user_id: session?.user?.id || null,
-          staff_email: staffEmail,
-          target_brand: targetBrand,
-          prefill_payload: {
-            contact_id: contact.id,
-            name: contact.full_name || '',
-            email: contact.email || '',
-            phone: contact.phone || '',
-            company: contact.company_node || '',
-            title: contact.job_title || '',
-          },
-        })
-        .select('token')
-        .single();
-
-      if (error || !handoff?.token) {
-        throw new Error(error?.message || 'Unable to mint SuperUser handoff token');
-      }
-
-      window.open(
-        `${baseOrigin}/operations?view=estimate&handoff=${encodeURIComponent(handoff.token)}`,
-        '_blank',
-        'noopener,noreferrer'
-      );
-    } catch (err) {
-      showToast(`Estimate hand-off failed: ${err.message}`);
-    } finally {
-      setLaunchingEstimate(false);
-    }
   }
 
   async function handleFrozenDeepDive(decision) {
@@ -707,7 +712,7 @@ export default function Contact() {
         note: '30-Day Frozen Report Deep Dive utilized — fresh August dossier requested.',
         author: 'Charles Nnamdi',
       });
-      showToast('Deep Dive triggered · August researching…');
+      toast.show('Deep Dive triggered · August researching…');
       await runReresearch();
     } else {
       await appendNote(id, {
@@ -715,7 +720,7 @@ export default function Contact() {
         note: '30-Day Frozen Report Deep Dive deferred.',
         author: 'Charles Nnamdi',
       });
-      showToast('Deep Dive deferred');
+      toast.show('Deep Dive deferred');
       loadContact();
     }
   }
@@ -736,7 +741,7 @@ export default function Contact() {
         })
         .eq('id', id)
     );
-    showToast('❄️ Decay refreshed +180 days · Running August dossier');
+    toast.show('❄️ Decay refreshed +180 days · Running August dossier');
     await runReresearch();
   }
 
@@ -758,7 +763,7 @@ export default function Contact() {
     );
     if (!ok) return;
     setNewAssociate('');
-    showToast('Added ✓');
+    toast.show('Added ✓');
     loadContact();
   }
 
@@ -768,10 +773,7 @@ export default function Contact() {
       must(
         supabase
           .from('platform_contacts')
-          .update({
-            associates: existing.filter((a) => a !== name),
-            updated_at: new Date().toISOString(),
-          })
+          .update({ associates: existing.filter((a) => a !== name), updated_at: new Date().toISOString() })
           .eq('id', id)
       )
     );
@@ -794,7 +796,7 @@ export default function Contact() {
     );
     if (!ok) return;
     setAddPipeSheet(false);
-    showToast('Pipeline added ✓');
+    toast.show('Pipeline added ✓');
     loadContact();
   }
 
@@ -802,7 +804,7 @@ export default function Contact() {
     const stages = PIPELINE_STAGES[pipe.entity]?.[pipe.pitch_type] || [];
     const idx = stages.indexOf(pipe.stage);
     if (idx < 0 || idx >= stages.length - 1) {
-      showToast('Already at final stage');
+      toast.show('Already at final stage');
       return;
     }
     const ok = await attempt('Advancing', () =>
@@ -819,7 +821,7 @@ export default function Contact() {
       )
     );
     if (ok) {
-      showToast(`Advanced → ${stageLabel(stages[idx + 1])}`);
+      toast.show(`Advanced → ${stageLabel(stages[idx + 1])}`);
       loadContact();
     }
   }
@@ -845,15 +847,11 @@ export default function Contact() {
         }),
       });
       const data = await res.json();
-      if (data.error) {
-        throw new Error(
-          data.retry_after ? `Wait ${data.retry_after}s before re-researching` : data.error
-        );
-      }
-      showToast(`Research updated · ${data.entries} entries${data.news ? ' · ⚡ News found' : ''}`);
+      if (data.error) throw new Error(data.retry_after ? `Wait ${data.retry_after}s before re-researching` : data.error);
+      toast.show(`Research updated · ${data.entries} entries${data.news ? ' · ⚡ News found' : ''}`);
       loadContact();
     } catch (e) {
-      showToast(`Re-research failed: ${e.message}`);
+      toast.show(`Re-research failed: ${e.message}`);
     }
     setReresearching(false);
     setResearchCooldown(true);
@@ -864,9 +862,7 @@ export default function Contact() {
     await attempt('Logging angle', () =>
       appendNote(id, {
         type: 'outreach',
-        note: `${channel} outreach via angle: "${angleText.slice(0, 120)}${
-          angleText.length > 120 ? '…' : ''
-        }"`,
+        note: `${channel} outreach via angle: "${angleText.slice(0, 120)}${angleText.length > 120 ? '…' : ''}"`,
         author: 'Charles Nnamdi',
       })
     );
@@ -883,7 +879,7 @@ export default function Contact() {
     logAngleUsed(text, channel);
     setAnglePopup(null);
     setComposeOptions(false);
-    showToast(`${channel === 'email' ? 'Email' : 'Text'} opened · angle logged`);
+    toast.show(`${channel === 'email' ? 'Email' : 'Text'} opened · angle logged`);
   }
 
   async function saveResearch() {
@@ -903,106 +899,76 @@ export default function Contact() {
     if (!ok) return;
     setNewResearch({ type: 'person', content: '' });
     setResearchOpen(false);
-    showToast('Research saved ✓');
+    toast.show('Research saved ✓');
     loadContact();
   }
 
   if (loading) return <div className="spinner" />;
-  if (!contact) {
-    return (
-      <div className="empty-state">
-        <div>Contact not found.</div>
-      </div>
-    );
-  }
+  if (!contact) return <div className="empty-state"><div>Contact not found.</div></div>;
 
   const tInfo = tempInfo(contact);
   const liveTemp = tInfo.temp;
-  const refreshCycles = getRefreshCycles(tInfo);
-  const tr =
-    {
-      up: ['↗', '#03DAC6'],
-      down: ['↘', '#CF6679'],
-      flat: ['→', '#666'],
-    }[tInfo.trend] || ['→', '#666'];
+  const tr = { up: ['↗', '#03DAC6'], down: ['↘', '#CF6679'], flat: ['→', '#666'] }[tInfo.trend] || ['→', '#666'];
   const preferred = contact.preferred_comm_channel;
   const thread = parseThread(contact.notes_thread);
   const funnelNext = getFunnelNext(contact, funnelTouches);
   const touchesDone = contact.current_touch || getTouchNumber(thread);
-  const ingestionLabel =
-    INGESTION_LABELS[contact.ingestion_source] || contact.ingestion_source || 'Manual Entry';
+  const ingestionLabel = INGESTION_LABELS[contact.ingestion_source] || contact.ingestion_source || 'Unknown';
   const associates = Array.isArray(contact.associates) ? contact.associates : [];
   const nextScheduled = funnelTouches.find((t) => t.status === 'scheduled');
 
+  const chip = {
+    fontSize: '.55rem',
+    color: 'var(--text-muted)',
+    background: 'var(--bg-primary)',
+    border: '1px solid var(--border)',
+    padding: '2px 7px',
+    borderRadius: 3,
+    fontWeight: 700,
+  };
+
   return (
-    <div style={{ padding: '12px 14px 80px', maxWidth: '760px', margin: '0 auto' }}>
-      {/* ── IDENTITY HEADER CARD ──────────────────────────────── */}
+    <div>
+      {/* ── IDENTITY & THERMODYNAMICS ────────────────────────── */}
       <div className="panel" style={{ marginBottom: 10 }}>
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'flex-start',
-            marginBottom: 8,
-          }}
-        >
-          <div style={{ minWidth: 0, flex: 1 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-              <span style={{ fontSize: '1.12rem', fontWeight: 800, color: 'var(--text-main)' }}>
-                {contact.full_name}
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 8 }}>
+          <div style={{ flex: 1 }}>
+            <div style={{ fontWeight: 800, fontSize: '1.05rem', marginBottom: 3 }}>{contact.full_name}</div>
+            {contact.company_node && (
+              <div style={{ fontSize: '.8rem', color: 'var(--accent-silver)', marginBottom: 2 }}>{contact.company_node}</div>
+            )}
+            {contact.job_title && (
+              <div style={{ fontSize: '.72rem', color: 'var(--text-muted)', marginBottom: 6 }}>{contact.job_title}</div>
+            )}
+            <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+              <span style={chip}>{tierFullLabel(contact.contact_tier)}</span>
+              <span style={chip}>{ingestionLabel}</span>
+              <span style={{ ...chip, textTransform: 'capitalize' }}>
+                {tInfo.stage === 'frozen'
+                  ? `❄️ Frozen (${tInfo.daysOnFrozen}d)`
+                  : tInfo.stage === 'archive'
+                  ? 'Archive (180d+)'
+                  : contact.relationship_status?.replace(/_/g, ' ')}
               </span>
-              <span className="badge" style={{ fontSize: '.58rem' }}>
-                {tierLabel(contact.contact_tier)}
-              </span>
-              {contact.ecosystem_target && (
-                <span className="badge" style={{ fontSize: '.58rem', opacity: 0.8 }}>
-                  {contact.ecosystem_target}
+              {contact.encounter_date && (
+                <span style={chip}>
+                  Met {formatDate(contact.encounter_date)} · {daysSince(contact.encounter_date)}d
                 </span>
               )}
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                style={{ fontSize: '.58rem', padding: '2px 7px' }}
-                onClick={startEditing}
-              >
-                Edit Entry
-              </button>
-            </div>
-
-            {(contact.company_node || contact.job_title) && (
-              <div
-                style={{
-                  fontSize: '.76rem',
-                  color: 'var(--accent-silver)',
-                  marginTop: 4,
-                  lineHeight: 1.4,
-                }}
-              >
-                {[contact.company_node, contact.job_title].filter(Boolean).join(' · ')}
-              </div>
-            )}
-
-            <div
-              style={{
-                fontSize: '.6rem',
-                color: 'var(--text-muted)',
-                marginTop: 4,
-              }}
-            >
-              {ingestionLabel} · Entered {relativeDate(contact.encounter_date || contact.created_at)}
+              {contact.is_minor && (
+                <span style={{ ...chip, color: '#FFB74D', borderColor: 'rgba(255,183,77,.4)' }}>MINOR</span>
+              )}
             </div>
           </div>
 
           <div style={{ textAlign: 'right', flexShrink: 0, marginLeft: 12 }}>
             <div style={{ display: 'flex', alignItems: 'baseline', gap: 5, justifyContent: 'flex-end' }}>
-              {refreshCycles > 0 && (
-                <span
-                  title={`Refreshed ${refreshCycles} time${refreshCycles === 1 ? '' : 's'}`}
-                  style={{ fontSize: '.68rem', color: '#81C784', fontWeight: 700 }}
-                >
-                  ↻ {refreshCycles}
-                </span>
-              )}
+              <span
+                title={`Added / Encountered ${tInfo.encounterCount} time${tInfo.encounterCount === 1 ? '' : 's'}`}
+                style={{ fontSize: '.68rem', color: 'var(--text-muted)', fontWeight: 700 }}
+              >
+                ↻ ({tInfo.encounterCount})
+              </span>
               {tInfo.isSnowflakeRefreshed && (
                 <span title="180-Day Decay Refresh Active" style={{ fontSize: '.9rem' }}>
                   ❄️
@@ -1013,15 +979,7 @@ export default function Contact() {
                 {liveTemp.toFixed(1)}°
               </span>
             </div>
-            <div
-              style={{
-                fontSize: '.55rem',
-                color: tempColor(liveTemp),
-                fontWeight: 700,
-                letterSpacing: '.8px',
-                marginTop: 2,
-              }}
-            >
+            <div style={{ fontSize: '.55rem', color: tempColor(liveTemp), fontWeight: 700, letterSpacing: '.8px', marginTop: 2 }}>
               {tempLabel(liveTemp)}
             </div>
             <div style={{ fontSize: '.55rem', color: 'var(--text-muted)', marginTop: 4 }}>
@@ -1031,48 +989,19 @@ export default function Contact() {
         </div>
 
         {[
-          contact.email && {
-            icon: '📧',
-            val: contact.email,
-            href: `mailto:${contact.email}`,
-            external: false,
-          },
-          contact.phone && {
-            icon: '📞',
-            val: contact.phone,
-            href: `tel:${contact.phone}`,
-            external: false,
-          },
-          contact.website && {
-            icon: '🌐',
-            val: contact.website,
-            href: contact.website.startsWith('http')
-              ? contact.website
-              : `https://${contact.website}`,
-            external: true,
-          },
-          contact.linkedin_url && {
-            icon: '💼',
-            val: 'LinkedIn ↗',
-            href: contact.linkedin_url.startsWith('http')
-              ? contact.linkedin_url
-              : `https://${contact.linkedin_url}`,
-            external: true,
-          },
-          contact.instagram_handle && {
-            icon: '📸',
-            val: `@${contact.instagram_handle.replace(/^@/, '')} ↗`,
-            href: `https://instagram.com/${contact.instagram_handle.replace(/^@/, '')}`,
-            external: true,
-          },
+          contact.email            && { icon: '📧', val: contact.email, href: `mailto:${contact.email}` },
+          contact.phone            && { icon: '📞', val: contact.phone, href: `tel:${contact.phone}` },
+          contact.website          && { icon: '🌐', val: contact.website, href: contact.website.startsWith('http') ? contact.website : `https://${contact.website}` },
+          contact.linkedin_url     && { icon: '💼', val: 'LinkedIn', href: contact.linkedin_url.startsWith('http') ? contact.linkedin_url : `https://${contact.linkedin_url}` },
+          contact.instagram_handle && { icon: '📸', val: `@${contact.instagram_handle}`, href: `https://instagram.com/${contact.instagram_handle.replace('@', '')}` },
         ]
           .filter(Boolean)
           .map((r, i) => (
             <a
               key={i}
               href={r.href}
-              target={r.external ? '_blank' : undefined}
-              rel={r.external ? 'noopener noreferrer' : undefined}
+              target="_blank"
+              rel="noreferrer"
               style={{
                 display: 'flex',
                 alignItems: 'center',
@@ -1084,49 +1013,21 @@ export default function Contact() {
               }}
             >
               <span>{r.icon}</span>
-              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {r.val}
-              </span>
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{r.val}</span>
             </a>
           ))}
       </div>
 
       {/* ── AUGUST DRAFT DOSSIER CONFIRMATION BANNER ──────────── */}
       {contact.funnel_status === 'pending_verification' && (
-        <div
-          style={{
-            padding: '12px 14px',
-            marginBottom: 10,
-            background: 'rgba(255,183,77,.08)',
-            border: '1px solid rgba(255,183,77,.35)',
-            borderRadius: 8,
-          }}
-        >
-          <div
-            style={{
-              fontSize: '.6rem',
-              fontWeight: 700,
-              color: '#FFB74D',
-              letterSpacing: '1.5px',
-              textTransform: 'uppercase',
-              marginBottom: 4,
-            }}
-          >
+        <div style={{ padding: '12px 14px', marginBottom: 10, background: 'rgba(255,183,77,.08)', border: '1px solid rgba(255,183,77,.35)', borderRadius: 8 }}>
+          <div style={{ fontSize: '.6rem', fontWeight: 700, color: '#FFB74D', letterSpacing: '1.5px', textTransform: 'uppercase', marginBottom: 4 }}>
             ⏳ August Draft Dossier
           </div>
-          <div
-            style={{
-              fontSize: '.75rem',
-              color: 'var(--text-muted)',
-              marginBottom: 10,
-              lineHeight: 1.5,
-            }}
-          >
-            Review August&apos;s research below, customize CRM fields if desired, then tap Codify
-            &amp; Enroll to activate the Day 1 / 4 / 10 / 21 acquisition cadence.
+          <div style={{ fontSize: '.75rem', color: 'var(--text-muted)', marginBottom: 10, lineHeight: 1.5 }}>
+            Review August&apos;s research below, customize CRM fields if desired, then tap Codify &amp; Enroll to activate the Day 1 / 4 / 10 / 21 acquisition cadence.
           </div>
           <button
-            type="button"
             className="btn btn-outline-green btn-sm"
             style={{ width: '100%' }}
             onClick={async () => {
@@ -1143,7 +1044,7 @@ export default function Contact() {
                 .eq('contact_id', id)
                 .eq('commitment_type', 'housekeeping')
                 .eq('status', 'active');
-              showToast('Dossier codified & enrolled in Day 1/4/10/21 cadence ✓');
+              toast.show('Dossier codified & enrolled in Day 1/4/10/21 cadence ✓');
               loadContact();
             }}
           >
@@ -1154,51 +1055,18 @@ export default function Contact() {
 
       {/* ── 30-DAY FROZEN REPORT DEEP DIVE GATE ───────────────── */}
       {tInfo.deepDiveEligible && (
-        <div
-          style={{
-            padding: '12px 14px',
-            marginBottom: 10,
-            background: 'rgba(79,195,247,.08)',
-            border: '1px solid rgba(79,195,247,.35)',
-            borderRadius: 8,
-          }}
-        >
-          <div
-            style={{
-              fontSize: '.6rem',
-              fontWeight: 700,
-              color: '#4FC3F7',
-              letterSpacing: '1.5px',
-              textTransform: 'uppercase',
-              marginBottom: 4,
-            }}
-          >
+        <div style={{ padding: '12px 14px', marginBottom: 10, background: 'rgba(79,195,247,.08)', border: '1px solid rgba(79,195,247,.35)', borderRadius: 8 }}>
+          <div style={{ fontSize: '.6rem', fontWeight: 700, color: '#4FC3F7', letterSpacing: '1.5px', textTransform: 'uppercase', marginBottom: 4 }}>
             ❄️ Frozen Report ({tInfo.daysOnFrozen} Days) · Deep Dive Available
           </div>
-          <div
-            style={{
-              fontSize: '.73rem',
-              color: 'var(--text-muted)',
-              marginBottom: 10,
-              lineHeight: 1.5,
-            }}
-          >
-            This contact has been on the Frozen Report for 30+ days. Run a targeted August Deep Dive
-            now or defer.
+          <div style={{ fontSize: '.73rem', color: 'var(--text-muted)', marginBottom: 10, lineHeight: 1.5 }}>
+            This contact has been on the Frozen Report for 30+ days. Run a targeted August Deep Dive now or defer.
           </div>
           <div className="btn-row">
-            <button
-              type="button"
-              className="btn btn-outline-green btn-sm"
-              onClick={() => handleFrozenDeepDive('utilize')}
-            >
+            <button className="btn btn-outline-green btn-sm" onClick={() => handleDeepDive('utilize')}>
               Utilize Deep Dive
             </button>
-            <button
-              type="button"
-              className="btn btn-outline btn-sm"
-              onClick={() => handleFrozenDeepDive('defer')}
-            >
+            <button className="btn btn-outline btn-sm" onClick={() => handleDeepDive('defer')}>
               Defer
             </button>
           </div>
@@ -1207,44 +1075,14 @@ export default function Contact() {
 
       {/* ── ARCHIVE REPORT (180D+) RETENTION STEWARDSHIP ───────── */}
       {tInfo.stage === 'archive' && (
-        <div
-          style={{
-            padding: '12px 14px',
-            marginBottom: 10,
-            background: 'rgba(255,183,77,.08)',
-            border: '1px solid rgba(255,183,77,.35)',
-            borderRadius: 8,
-          }}
-        >
-          <div
-            style={{
-              fontSize: '.6rem',
-              fontWeight: 700,
-              color: '#FFB74D',
-              letterSpacing: '1.5px',
-              textTransform: 'uppercase',
-              marginBottom: 4,
-            }}
-          >
+        <div style={{ padding: '12px 14px', marginBottom: 10, background: 'rgba(255,183,77,.08)', border: '1px solid rgba(255,183,77,.35)', borderRadius: 8 }}>
+          <div style={{ fontSize: '.6rem', fontWeight: 700, color: '#FFB74D', letterSpacing: '1.5px', textTransform: 'uppercase', marginBottom: 4 }}>
             Archive Report (Past 180 Days)
           </div>
-          <div
-            style={{
-              fontSize: '.73rem',
-              color: 'var(--text-muted)',
-              marginBottom: 10,
-              lineHeight: 1.5,
-            }}
-          >
-            Refresh the decay timer for another 180 days (marked with ❄️ next to temperature) and
-            trigger 1 fresh August research query.
+          <div style={{ fontSize: '.73rem', color: 'var(--text-muted)', marginBottom: 10, lineHeight: 1.5 }}>
+            Refresh the decay timer for another 180 days (marked with ❄️ next to temperature) and trigger 1 fresh August research query.
           </div>
-          <button
-            type="button"
-            className="btn btn-silver btn-sm"
-            style={{ width: '100%' }}
-            onClick={handleRefresh180Days}
-          >
+          <button className="btn btn-silver btn-sm" style={{ width: '100%' }} onClick={handleRefresh180Days}>
             ❄️ Refresh Decay Timer (+180 Days)
           </button>
         </div>
@@ -1261,62 +1099,37 @@ export default function Contact() {
               alignItems: 'center',
               padding: '10px 14px',
               background: funnelNext.urgent ? 'rgba(239,83,80,.1)' : 'rgba(3,218,198,.07)',
-              border: `1px solid ${
-                funnelNext.urgent ? 'rgba(239,83,80,.4)' : 'rgba(3,218,198,.3)'
-              }`,
+              border: `1px solid ${funnelNext.urgent ? 'rgba(239,83,80,.4)' : 'rgba(3,218,198,.3)'}`,
               borderRadius: funnelOpen ? '8px 8px 0 0' : 8,
               cursor: 'pointer',
             }}
           >
             <div>
-              <div
-                style={{
-                  fontSize: '.6rem',
-                  fontWeight: 700,
-                  color: 'var(--text-muted)',
-                  letterSpacing: '1.5px',
-                  textTransform: 'uppercase',
-                  marginBottom: 2,
-                }}
-              >
+              <div style={{ fontSize: '.6rem', fontWeight: 700, color: 'var(--text-muted)', letterSpacing: '1.5px', textTransform: 'uppercase', marginBottom: 2 }}>
                 Next Step (1 / 4 / 10 / 21)
               </div>
-              <div style={{ fontSize: '.82rem', fontWeight: 700, color: funnelNext.color }}>
-                {funnelNext.label}
-              </div>
+              <div style={{ fontSize: '.82rem', fontWeight: 700, color: funnelNext.color }}>{funnelNext.label}</div>
             </div>
-            <span style={{ fontSize: '.6rem', color: 'var(--text-muted)', fontWeight: 700 }}>
-              {funnelOpen ? '▾' : '▸'}
-            </span>
+            <span style={{ fontSize: '.6rem', color: 'var(--text-muted)', fontWeight: 700 }}>{funnelOpen ? '▾' : '▸'}</span>
           </div>
           {funnelOpen && (
             <div
               style={{
                 padding: '10px 14px',
                 background: funnelNext.urgent ? 'rgba(239,83,80,.05)' : 'rgba(3,218,198,.04)',
-                border: `1px solid ${
-                  funnelNext.urgent ? 'rgba(239,83,80,.4)' : 'rgba(3,218,198,.3)'
-                }`,
+                border: `1px solid ${funnelNext.urgent ? 'rgba(239,83,80,.4)' : 'rgba(3,218,198,.3)'}`,
                 borderTop: 'none',
                 borderRadius: '0 0 8px 8px',
               }}
             >
               {contact.next_action && (
-                <div
-                  style={{
-                    fontSize: '.7rem',
-                    color: 'var(--text-muted)',
-                    marginBottom: 6,
-                    lineHeight: 1.4,
-                  }}
-                >
+                <div style={{ fontSize: '.7rem', color: 'var(--text-muted)', marginBottom: 6, lineHeight: 1.4 }}>
                   {contact.next_action}
                 </div>
               )}
               {nextScheduled && (
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                   <button
-                    type="button"
                     disabled={advancingTouch}
                     onClick={() => advanceFunnelTouch(nextScheduled.touch_number, 'sent')}
                     style={{
@@ -1336,7 +1149,6 @@ export default function Contact() {
                     T{nextScheduled.touch_number} Sent ✓
                   </button>
                   <button
-                    type="button"
                     disabled={advancingTouch}
                     onClick={() => advanceFunnelTouch(nextScheduled.touch_number, 'replied')}
                     style={{
@@ -1356,7 +1168,6 @@ export default function Contact() {
                     T{nextScheduled.touch_number} Replied ✓
                   </button>
                   <button
-                    type="button"
                     disabled={advancingTouch}
                     onClick={() => advanceFunnelTouch(nextScheduled.touch_number, 'no_response')}
                     style={{
@@ -1432,29 +1243,17 @@ export default function Contact() {
         </div>
       )}
 
-      {/* ── COMM BUTTONS + AURASTAGE SUPERUSER "+ ESTIMATE" ─────── */}
+      {/* ── COMM BUTTONS + AURASTAGE "+ ESTIMATE" DEEP-LINK ───── */}
       <div className="panel" style={{ marginBottom: 10 }}>
         {contact.is_minor && contact.minor_direct_block && (
-          <div
-            style={{
-              padding: '6px 10px',
-              marginBottom: 8,
-              background: 'rgba(255,183,77,.1)',
-              border: '1px solid rgba(255,183,77,.3)',
-              borderRadius: 6,
-              fontSize: '.65rem',
-              color: '#FFB74D',
-              fontWeight: 700,
-            }}
-          >
+          <div style={{ padding: '6px 10px', marginBottom: 8, background: 'rgba(255,183,77,.1)', border: '1px solid rgba(255,183,77,.3)', borderRadius: 6, fontSize: '.65rem', color: '#FFB74D', fontWeight: 700 }}>
             ⚠️ Minor — route all contact through guardian
           </div>
         )}
         <div className="comm-row">
-          {COMM_OPTIONS.filter((o) => Boolean(o.href(contact))).map((opt) => (
+          {COMM_OPTIONS.filter((o) => !!o.href(contact)).map((opt) => (
             <button
               key={opt.key}
-              type="button"
               className={`comm-btn${preferred === opt.key ? ' preferred' : ''}`}
               onClick={() => initiateComm(opt)}
             >
@@ -1464,34 +1263,19 @@ export default function Contact() {
           ))}
         </div>
         <div className="btn-row" style={{ marginTop: 6 }}>
-          <button
-            type="button"
-            className="btn btn-outline btn-sm"
-            onClick={() => setSloaneRelay(true)}
-          >
+          <button className="btn btn-outline btn-sm" onClick={() => setSloaneRelay(true)}>
             📋 Log for Sloane
           </button>
-          <button
-            type="button"
-            className="btn btn-outline-green btn-sm"
-            disabled={launchingEstimate}
-            onClick={openAuraStageEstimate}
-          >
-            {launchingEstimate ? 'Authenticating SuperUser…' : '+ Estimate (AuraStage)'}
+          <button className="btn btn-outline-green btn-sm" onClick={openAuraStageEstimate}>
+            + Estimate (AuraStage)
           </button>
         </div>
       </div>
 
-      {/* ── ASSOCIATES ────────────────────────────────────────── */}
+      {/* ── ASSOCIATES ───────────────────────────────────────── */}
       <div className="panel" style={{ marginBottom: 10 }}>
         <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            cursor: 'pointer',
-            marginBottom: associatesOpen ? 8 : 0,
-          }}
+          style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer', marginBottom: associatesOpen ? 8 : 0 }}
           onClick={() => setAssociatesOpen((o) => !o)}
         >
           <div className="panel-title" style={{ marginBottom: 0 }}>
@@ -1521,17 +1305,8 @@ export default function Contact() {
                 >
                   {a}
                   <button
-                    type="button"
                     onClick={() => removeAssociate(a)}
-                    style={{
-                      background: 'none',
-                      border: 'none',
-                      color: 'var(--text-muted)',
-                      cursor: 'pointer',
-                      fontSize: '.7rem',
-                      padding: 0,
-                      lineHeight: 1,
-                    }}
+                    style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', fontSize: '.7rem', padding: 0, lineHeight: 1 }}
                   >
                     ✕
                   </button>
@@ -1552,7 +1327,7 @@ export default function Contact() {
                   }
                 }}
               />
-              <button type="button" className="btn btn-outline btn-sm" onClick={addAssociate}>
+              <button className="btn btn-outline btn-sm" onClick={addAssociate}>
                 Add
               </button>
             </div>
@@ -1560,36 +1335,25 @@ export default function Contact() {
         )}
       </div>
 
-      {/* ── CRM FIELDS & FULL EDIT ENTRY ──────────────────────── */}
+      {/* ── CRM FIELDS ───────────────────────────────────────── */}
       <div className="panel" style={{ marginBottom: 10 }}>
         <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            cursor: 'pointer',
-            marginBottom: crmOpen ? 8 : 0,
-          }}
+          style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer', marginBottom: crmOpen ? 8 : 0 }}
           onClick={() => setCrmOpen((o) => !o)}
         >
-          <div className="panel-title" style={{ marginBottom: 0 }}>
-            CRM Fields &amp; Entry Identity
-          </div>
+          <div className="panel-title" style={{ marginBottom: 0 }}>CRM Fields</div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={(e) => {
-                e.stopPropagation();
-                if (editMode) {
-                  setEditMode(false);
-                } else {
-                  startEditing();
-                }
-              }}
-            >
-              {editMode ? 'Cancel' : 'Edit'}
-            </button>
+            {crmOpen && (
+              <button
+                className="btn btn-ghost btn-sm"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setEditMode(!editMode);
+                }}
+              >
+                {editMode ? 'Cancel' : 'Edit'}
+              </button>
+            )}
             <span style={{ fontSize: '.6rem', color: 'var(--text-muted)', fontWeight: 700 }}>
               {crmOpen ? '▾' : '▸'}
             </span>
@@ -1598,153 +1362,6 @@ export default function Contact() {
         {crmOpen &&
           (editMode ? (
             <>
-              <div className="grid-2">
-                <div className="input-group">
-                  <label>Full Name</label>
-                  <input
-                    type="text"
-                    className="hud-in"
-                    value={editFields.full_name}
-                    onChange={(e) => setEditFields((p) => ({ ...p, full_name: e.target.value }))}
-                  />
-                </div>
-                <div className="input-group">
-                  <label>Company / House</label>
-                  <input
-                    type="text"
-                    className="hud-in"
-                    value={editFields.company_node}
-                    onChange={(e) =>
-                      setEditFields((p) => ({ ...p, company_node: e.target.value }))
-                    }
-                  />
-                </div>
-              </div>
-
-              <div className="grid-2">
-                <div className="input-group">
-                  <label>Job Title / Role</label>
-                  <input
-                    type="text"
-                    className="hud-in"
-                    value={editFields.job_title}
-                    onChange={(e) => setEditFields((p) => ({ ...p, job_title: e.target.value }))}
-                  />
-                </div>
-                <div className="input-group">
-                  <label>House Target</label>
-                  <select
-                    className="hud-in"
-                    value={editFields.ecosystem_target}
-                    onChange={(e) =>
-                      setEditFields((p) => ({ ...p, ecosystem_target: e.target.value }))
-                    }
-                  >
-                    <option value="NMC">NMC — Nnamdi Media</option>
-                    <option value="NFINITY">NFINITY — Nfinity Studios</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid-2">
-                <div className="input-group">
-                  <label>Email</label>
-                  <input
-                    type="email"
-                    className="hud-in"
-                    value={editFields.email}
-                    onChange={(e) => setEditFields((p) => ({ ...p, email: e.target.value }))}
-                  />
-                </div>
-                <div className="input-group">
-                  <label>Phone</label>
-                  <input
-                    type="tel"
-                    className="hud-in"
-                    value={editFields.phone}
-                    onChange={(e) => setEditFields((p) => ({ ...p, phone: e.target.value }))}
-                  />
-                </div>
-              </div>
-
-              <div className="grid-2">
-                <div className="input-group">
-                  <label>LinkedIn URL</label>
-                  <input
-                    type="text"
-                    className="hud-in"
-                    value={editFields.linkedin_url}
-                    onChange={(e) =>
-                      setEditFields((p) => ({ ...p, linkedin_url: e.target.value }))
-                    }
-                  />
-                </div>
-                <div className="input-group">
-                  <label>Instagram Handle</label>
-                  <input
-                    type="text"
-                    className="hud-in"
-                    value={editFields.instagram_handle}
-                    onChange={(e) =>
-                      setEditFields((p) => ({ ...p, instagram_handle: e.target.value }))
-                    }
-                  />
-                </div>
-              </div>
-
-              <div className="grid-2">
-                <div className="input-group">
-                  <label>Follow-Up Date</label>
-                  <input
-                    type="date"
-                    className="hud-in"
-                    value={editFields.follow_up_at}
-                    onChange={(e) =>
-                      setEditFields((p) => ({ ...p, follow_up_at: e.target.value }))
-                    }
-                  />
-                </div>
-                <div className="input-group">
-                  <label>Tier</label>
-                  <select
-                    className="hud-in"
-                    value={editFields.contact_tier}
-                    onChange={(e) =>
-                      setEditFields((p) => ({ ...p, contact_tier: e.target.value }))
-                    }
-                  >
-                    <option value="1">T1 — Primary</option>
-                    <option value="2">T2 — High Value</option>
-                    <option value="3">T3 — Maintenance</option>
-                    <option value="4">T4 — Unqualified</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="input-group">
-                <label>Relationship Status</label>
-                <select
-                  className="hud-in"
-                  value={editFields.relationship_status}
-                  onChange={(e) =>
-                    setEditFields((p) => ({ ...p, relationship_status: e.target.value }))
-                  }
-                >
-                  {[
-                    'active',
-                    'nurture',
-                    'paused',
-                    'disqualified',
-                    'do_not_contact',
-                    'archived',
-                  ].map((s) => (
-                    <option key={s} value={s}>
-                      {s.charAt(0).toUpperCase() + s.slice(1).replace(/_/g, ' ')}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
               <div className="input-group">
                 <label>Next Action</label>
                 <textarea
@@ -1753,85 +1370,71 @@ export default function Contact() {
                   onChange={(e) => setEditFields((p) => ({ ...p, next_action: e.target.value }))}
                 />
               </div>
-
               <div className="input-group">
-                <label>Networking Context &amp; Tags</label>
+                <label>Networking Notes</label>
                 <textarea
                   className="hud-in"
                   value={editFields.connection_rationale}
-                  onChange={(e) =>
-                    setEditFields((p) => ({ ...p, connection_rationale: e.target.value }))
-                  }
+                  onChange={(e) => setEditFields((p) => ({ ...p, connection_rationale: e.target.value }))}
                 />
               </div>
-
-              <button type="button" className="btn btn-silver" onClick={saveEdits}>
-                Save Changes ✓
-              </button>
-
-              <div
-                style={{
-                  marginTop: 20,
-                  paddingTop: 14,
-                  borderTop: '1px solid rgba(239, 83, 80, 0.3)',
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                }}
-              >
-                <span style={{ fontSize: '.62rem', color: '#EF5350', letterSpacing: '1px' }}>
-                  DANGER ZONE
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  style={{ color: '#EF5350', borderColor: '#EF5350' }}
-                  onClick={() => {
-                    setDeleteConfirmText('');
-                    setDeleteModalOpen(true);
-                  }}
-                >
-                  Delete Contact
-                </button>
+              <div className="grid-2">
+                <div className="input-group">
+                  <label>Follow-Up Date</label>
+                  <input
+                    type="date"
+                    className="hud-in"
+                    value={editFields.follow_up_at}
+                    onChange={(e) => setEditFields((p) => ({ ...p, follow_up_at: e.target.value }))}
+                  />
+                </div>
+                <div className="input-group">
+                  <label>Tier</label>
+                  <select
+                    className="hud-in"
+                    value={editFields.contact_tier}
+                    onChange={(e) => setEditFields((p) => ({ ...p, contact_tier: e.target.value }))}
+                  >
+                    <option value={1}>T1 — Primary</option>
+                    <option value={2}>T2 — High Value</option>
+                    <option value={3}>T3 — Maintenance</option>
+                    <option value={4}>T4 — Unqualified</option>
+                  </select>
+                </div>
               </div>
+              <div className="input-group">
+                <label>Relationship Status</label>
+                <select
+                  className="hud-in"
+                  value={editFields.relationship_status}
+                  onChange={(e) => setEditFields((p) => ({ ...p, relationship_status: e.target.value }))}
+                >
+                  {['active', 'nurture', 'paused', 'disqualified', 'do_not_contact', 'archived'].map((s) => (
+                    <option key={s} value={s}>
+                      {s.charAt(0).toUpperCase() + s.slice(1).replace(/_/g, ' ')}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <button className="btn btn-silver" onClick={saveEdits}>
+                Save Changes
+              </button>
             </>
           ) : (
             <>
               {contact.next_action && (
                 <div style={{ marginBottom: 8 }}>
-                  <div
-                    style={{
-                      fontSize: '.58rem',
-                      color: 'var(--text-muted)',
-                      letterSpacing: '1px',
-                      textTransform: 'uppercase',
-                      marginBottom: 3,
-                    }}
-                  >
+                  <div style={{ fontSize: '.58rem', color: 'var(--text-muted)', letterSpacing: '1px', textTransform: 'uppercase', marginBottom: 3 }}>
                     Next Action
                   </div>
-                  <div
-                    style={{
-                      fontSize: '.78rem',
-                      color: 'var(--accent-silver)',
-                      lineHeight: 1.5,
-                    }}
-                  >
+                  <div style={{ fontSize: '.78rem', color: 'var(--accent-silver)', lineHeight: 1.5 }}>
                     {contact.next_action}
                   </div>
                 </div>
               )}
               {contact.connection_rationale && (
                 <div>
-                  <div
-                    style={{
-                      fontSize: '.58rem',
-                      color: 'var(--text-muted)',
-                      letterSpacing: '1px',
-                      textTransform: 'uppercase',
-                      marginBottom: 3,
-                    }}
-                  >
+                  <div style={{ fontSize: '.58rem', color: 'var(--text-muted)', letterSpacing: '1px', textTransform: 'uppercase', marginBottom: 3 }}>
                     Context
                   </div>
                   <div style={{ fontSize: '.75rem', color: 'var(--text-muted)', lineHeight: 1.5 }}>
@@ -1840,24 +1443,16 @@ export default function Contact() {
                 </div>
               )}
               {!contact.next_action && !contact.connection_rationale && (
-                <div style={{ fontSize: '.72rem', color: 'var(--text-muted)' }}>
-                  Tap Edit Entry above to customize identity, tier, or notes.
-                </div>
+                <div style={{ fontSize: '.72rem', color: 'var(--text-muted)' }}>Tap Edit to add notes.</div>
               )}
             </>
           ))}
       </div>
 
-      {/* ── PIPELINE ──────────────────────────────────────────── */}
+      {/* ── PIPELINE ─────────────────────────────────────────── */}
       <div className="panel" style={{ marginBottom: 10 }}>
         <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            cursor: 'pointer',
-            marginBottom: pipelineOpen ? 8 : 0,
-          }}
+          style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer', marginBottom: pipelineOpen ? 8 : 0 }}
           onClick={() => setPipelineOpen((o) => !o)}
         >
           <div className="panel-title" style={{ marginBottom: 0 }}>
@@ -1866,7 +1461,6 @@ export default function Contact() {
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             {pipelineOpen && (
               <button
-                type="button"
                 className="btn btn-ghost btn-sm"
                 onClick={(e) => {
                   e.stopPropagation();
@@ -1899,39 +1493,20 @@ export default function Contact() {
                     border: '1px solid var(--border-light)',
                   }}
                 >
-                  <div
-                    style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}
-                  >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
                     <div>
-                      <div
-                        style={{
-                          fontSize: '.65rem',
-                          fontWeight: 700,
-                          color: 'var(--accent-silver)',
-                        }}
-                      >
+                      <div style={{ fontSize: '.65rem', fontWeight: 700, color: 'var(--accent-silver)' }}>
                         {pipe.entity} — {pipe.pitch_type.replace(/_/g, ' ').toUpperCase()}
                       </div>
-                      <div
-                        style={{ fontSize: '.78rem', color: 'var(--accent-green)', marginTop: 1 }}
-                      >
+                      <div style={{ fontSize: '.78rem', color: 'var(--accent-green)', marginTop: 1 }}>
                         {stageLabel(pipe.stage)}
                       </div>
                     </div>
-                    <div
-                      style={{ fontSize: '.6rem', color: 'var(--text-muted)', textAlign: 'right' }}
-                    >
+                    <div style={{ fontSize: '.6rem', color: 'var(--text-muted)', textAlign: 'right' }}>
                       {pipe.assigned_to}
                     </div>
                   </div>
-                  <div
-                    style={{
-                      background: 'var(--border)',
-                      borderRadius: 2,
-                      height: 3,
-                      marginBottom: 5,
-                    }}
-                  >
+                  <div style={{ background: 'var(--border)', borderRadius: 2, height: 3, marginBottom: 5 }}>
                     <div
                       style={{
                         width: `${stages.length > 1 ? (idx / (stages.length - 1)) * 100 : 0}%`,
@@ -1943,7 +1518,6 @@ export default function Contact() {
                   </div>
                   {idx < stages.length - 1 && (
                     <button
-                      type="button"
                       className="btn btn-ghost btn-sm"
                       style={{ color: 'var(--accent-green)', fontSize: '.6rem' }}
                       onClick={() => advanceStage(pipe)}
@@ -1957,16 +1531,10 @@ export default function Contact() {
           ))}
       </div>
 
-      {/* ── RESEARCH & INTEL ──────────────────────────────────── */}
+      {/* ── RESEARCH & INTEL ─────────────────────────────────── */}
       <div className="panel" style={{ marginBottom: 10 }}>
         <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            cursor: 'pointer',
-            marginBottom: researchPanelOpen ? 8 : 0,
-          }}
+          style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer', marginBottom: researchPanelOpen ? 8 : 0 }}
           onClick={() => setResearchPanelOpen((o) => !o)}
         >
           <div className="panel-title" style={{ marginBottom: 0 }}>
@@ -1975,7 +1543,6 @@ export default function Contact() {
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             {researchPanelOpen && research.length > 1 && (
               <button
-                type="button"
                 className="btn btn-ghost btn-sm"
                 style={{ color: 'var(--text-muted)', fontSize: '.55rem' }}
                 onClick={(e) => {
@@ -1989,7 +1556,6 @@ export default function Contact() {
             {researchPanelOpen && (
               <>
                 <button
-                  type="button"
                   onClick={(e) => {
                     e.stopPropagation();
                     runReresearch();
@@ -2001,7 +1567,6 @@ export default function Contact() {
                   {reresearching ? '…' : researchCooldown ? '⏳' : '🔄'}
                 </button>
                 <button
-                  type="button"
                   className="btn btn-ghost btn-sm"
                   style={{ color: 'var(--accent-green)' }}
                   onClick={(e) => {
@@ -2021,14 +1586,7 @@ export default function Contact() {
         {researchPanelOpen && (
           <>
             {researchOpen && (
-              <div
-                style={{
-                  marginBottom: 10,
-                  padding: 10,
-                  background: 'var(--bg-primary)',
-                  borderRadius: 6,
-                }}
-              >
+              <div style={{ marginBottom: 10, padding: 10, background: 'var(--bg-primary)', borderRadius: 6 }}>
                 <div className="input-group">
                   <label>Type</label>
                   <select
@@ -2036,16 +1594,7 @@ export default function Contact() {
                     value={newResearch.type}
                     onChange={(e) => setNewResearch((p) => ({ ...p, type: e.target.value }))}
                   >
-                    {[
-                      'company',
-                      'person',
-                      'industry',
-                      'outreach_angle',
-                      'pitch_content',
-                      'mutual_connections',
-                      'news_trigger',
-                      'enrichment',
-                    ].map((t) => (
+                    {['company', 'person', 'industry', 'outreach_angle', 'pitch_content', 'mutual_connections', 'news_trigger', 'enrichment'].map((t) => (
                       <option key={t} value={t}>
                         {t.replace(/_/g, ' ')}
                       </option>
@@ -2061,12 +1610,7 @@ export default function Contact() {
                     onChange={(e) => setNewResearch((p) => ({ ...p, content: e.target.value }))}
                   />
                 </div>
-                <button
-                  type="button"
-                  className="btn btn-outline-green btn-sm"
-                  style={{ width: '100%' }}
-                  onClick={saveResearch}
-                >
+                <button className="btn btn-outline-green btn-sm" style={{ width: '100%' }} onClick={saveResearch}>
                   Save Research Entry
                 </button>
               </div>
@@ -2087,12 +1631,9 @@ export default function Contact() {
                     setComposeOptions(false);
                   }}
                   onDelete={async (rowId) => {
-                    const { error } = await supabase
-                      .from('contact_research')
-                      .delete()
-                      .eq('id', rowId);
+                    const { error } = await supabase.from('contact_research').delete().eq('id', rowId);
                     if (error) {
-                      showToast(error.message);
+                      toast.show(error.message);
                       return;
                     }
                     loadContact();
@@ -2104,17 +1645,11 @@ export default function Contact() {
         )}
       </div>
 
-      {/* ── MODEL RELEASES ────────────────────────────────────── */}
+      {/* ── RELEASES ─────────────────────────────────────────── */}
       {releases.length > 0 && (
         <div className="panel" style={{ marginBottom: 10 }}>
           <div
-            style={{
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              cursor: 'pointer',
-              marginBottom: releasesOpen ? 8 : 0,
-            }}
+            style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer', marginBottom: releasesOpen ? 8 : 0 }}
             onClick={() => setReleasesOpen((o) => !o)}
           >
             <div className="panel-title" style={{ marginBottom: 0 }}>
@@ -2152,34 +1687,20 @@ export default function Contact() {
                   </div>
                 </div>
                 <div style={{ textAlign: 'right' }}>
-                  <div
-                    style={{
-                      fontSize: '.6rem',
-                      color: r.status === 'COMPLETED' ? '#03DAC6' : '#FFB74D',
-                      fontWeight: 700,
-                    }}
-                  >
+                  <div style={{ fontSize: '.6rem', color: r.status === 'COMPLETED' ? '#03DAC6' : '#FFB74D', fontWeight: 700 }}>
                     {r.status}
                   </div>
-                  <div style={{ fontSize: '.55rem', color: 'var(--text-muted)' }}>
-                    {r.signing_date}
-                  </div>
+                  <div style={{ fontSize: '.55rem', color: 'var(--text-muted)' }}>{r.signing_date}</div>
                 </div>
               </div>
             ))}
         </div>
       )}
 
-      {/* ── ACTIVITY THREAD ───────────────────────────────────── */}
+      {/* ── ACTIVITY THREAD ──────────────────────────────────── */}
       <div className="panel" style={{ marginBottom: 10 }}>
         <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            cursor: 'pointer',
-            marginBottom: activityOpen ? 8 : 0,
-          }}
+          style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer', marginBottom: activityOpen ? 8 : 0 }}
           onClick={() => setActivityOpen((o) => !o)}
         >
           <div className="panel-title" style={{ marginBottom: 0 }}>
@@ -2207,9 +1728,7 @@ export default function Contact() {
                       </div>
                     )}
                     <div className="note-time">
-                      {n.author && (
-                        <span style={{ color: 'var(--text-muted)' }}>{n.author} · </span>
-                      )}
+                      {n.author && <span style={{ color: 'var(--text-muted)' }}>{n.author} · </span>}
                       {relativeDate(n.timestamp)}
                     </div>
                   </div>
@@ -2219,118 +1738,30 @@ export default function Contact() {
           ))}
       </div>
 
-      {/* ── PREVENTATIVE DELETE CONTACT MODAL ─────────────────── */}
-      {deleteModalOpen && (
-        <div
-          style={{
-            position: 'fixed',
-            inset: 0,
-            zIndex: 120,
-            background: 'rgba(0,0,0,0.85)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: 20,
-          }}
-        >
-          <div className="panel" style={{ maxWidth: 440, width: '100%', padding: 20 }}>
-            <h3 style={{ marginTop: 0, color: '#EF5350', fontSize: '1rem' }}>
-              Permanent Contact Deletion
-            </h3>
-            <p style={{ fontSize: '.76rem', color: 'var(--text-muted)', lineHeight: 1.55 }}>
-              You are permanently deleting <strong>{contact.full_name}</strong>
-              {contact.company_node ? ` (${contact.company_node})` : ''} and{' '}
-              <strong>{thread.length} logged touch records</strong>. This cannot be undone.
-            </p>
-            <label
-              style={{
-                display: 'block',
-                fontSize: '.64rem',
-                marginBottom: 6,
-                color: 'var(--accent-silver)',
-              }}
-            >
-              Type <strong>DELETE</strong> to unlock removal:
-            </label>
-            <input
-              type="text"
-              className="hud-in"
-              placeholder="DELETE"
-              value={deleteConfirmText}
-              onChange={(e) => setDeleteConfirmText(e.target.value)}
-              style={{ width: '100%', marginBottom: 14 }}
-            />
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={() => setDeleteModalOpen(false)}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={deleteConfirmText.trim() !== 'DELETE' || deletingEntry}
-                style={{
-                  background: deleteConfirmText.trim() === 'DELETE' ? '#EF5350' : '#333',
-                  color: '#FFF',
-                }}
-                onClick={handlePermanentDelete}
-              >
-                {deletingEntry ? 'Deleting…' : 'Permanently Delete Contact'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ── MODALS & OVERLAYS ─────────────────────────────────── */}
+      {/* ── MODALS & OVERLAYS ────────────────────────────────── */}
       <div className={`overlay${anglePopup ? ' open' : ''}`}>
         <div className="sheet">
           <div className="sheet-handle" />
-          <div
-            style={{
-              fontSize: '.6rem',
-              fontWeight: 700,
-              color: 'var(--accent-silver)',
-              textTransform: 'uppercase',
-              letterSpacing: '1.5px',
-              marginBottom: 10,
-            }}
-          >
+          <div style={{ fontSize: '.6rem', fontWeight: 700, color: 'var(--accent-silver)', textTransform: 'uppercase', letterSpacing: '1.5px', marginBottom: 10 }}>
             Outreach Angle
           </div>
-          <div
-            style={{
-              fontSize: '.75rem',
-              color: 'var(--text-muted)',
-              lineHeight: 1.6,
-              marginBottom: 16,
-              padding: '10px 12px',
-              background: 'var(--bg-primary)',
-              borderRadius: 6,
-              border: '1px solid var(--border)',
-            }}
-          >
+          <div style={{ fontSize: '.75rem', color: 'var(--text-muted)', lineHeight: 1.6, marginBottom: 16, padding: '10px 12px', background: 'var(--bg-primary)', borderRadius: 6, border: '1px solid var(--border)' }}>
             {anglePopup?.text}
           </div>
           {!composeOptions ? (
             <>
               <button
-                type="button"
                 className="btn btn-outline btn-sm"
                 style={{ width: '100%', marginBottom: 8 }}
                 onClick={() => {
                   navigator.clipboard.writeText(anglePopup?.text || '');
-                  showToast('Angle copied ✓');
+                  toast.show('Angle copied ✓');
                   setAnglePopup(null);
                 }}
               >
                 Copy
               </button>
               <button
-                type="button"
                 className="btn btn-outline-green btn-sm"
                 style={{ width: '100%', marginBottom: 8 }}
                 onClick={() => setComposeOptions(true)}
@@ -2342,7 +1773,6 @@ export default function Contact() {
             <>
               {contact.email && (
                 <button
-                  type="button"
                   className="btn btn-outline-green btn-sm"
                   style={{ width: '100%', marginBottom: 8 }}
                   onClick={() => openAngleCompose(anglePopup?.text || '', 'email')}
@@ -2352,7 +1782,6 @@ export default function Contact() {
               )}
               {contact.phone && (
                 <button
-                  type="button"
                   className="btn btn-outline btn-sm"
                   style={{ width: '100%', marginBottom: 8 }}
                   onClick={() => openAngleCompose(anglePopup?.text || '', 'text')}
@@ -2361,7 +1790,6 @@ export default function Contact() {
                 </button>
               )}
               <button
-                type="button"
                 className="btn btn-ghost btn-sm"
                 style={{ width: '100%', marginBottom: 8 }}
                 onClick={() => setComposeOptions(false)}
@@ -2371,7 +1799,6 @@ export default function Contact() {
             </>
           )}
           <button
-            type="button"
             className="btn btn-ghost"
             style={{ width: '100%' }}
             onClick={() => {
@@ -2384,28 +1811,18 @@ export default function Contact() {
         </div>
       </div>
 
-      <div className={`toast${toastState.visible ? ' show' : ''}`}>{toastState.msg}</div>
+      <div className={`toast${toast.visible ? ' show' : ''}`}>{toast.msg}</div>
 
       <div className={`overlay${returnPrompt ? ' open' : ''}`}>
         <div className="sheet">
           <div className="sheet-handle" />
           <div style={{ textAlign: 'center', marginBottom: 16 }}>
-            <div
-              style={{
-                fontSize: '.78rem',
-                fontWeight: 700,
-                color: 'var(--accent-silver)',
-                textTransform: 'uppercase',
-                letterSpacing: '1.5px',
-                marginBottom: 6,
-              }}
-            >
+            <div style={{ fontSize: '.78rem', fontWeight: 700, color: 'var(--accent-silver)', textTransform: 'uppercase', letterSpacing: '1.5px', marginBottom: 6 }}>
               Did you connect with
             </div>
             <div style={{ fontSize: '1.1rem', fontWeight: 800 }}>{contact.full_name}?</div>
           </div>
           <button
-            type="button"
             className="btn btn-outline-green"
             style={{ marginBottom: 8 }}
             onClick={() => {
@@ -2415,16 +1832,10 @@ export default function Contact() {
           >
             Yes — Log Outcome
           </button>
-          <button
-            type="button"
-            className="btn btn-outline"
-            style={{ width: '100%', marginBottom: 8 }}
-            onClick={logNoAnswer}
-          >
+          <button className="btn btn-outline" style={{ width: '100%', marginBottom: 8 }} onClick={logNoAnswer}>
             No Answer
           </button>
           <button
-            type="button"
             className="btn btn-ghost"
             style={{ width: '100%' }}
             onClick={() => {
@@ -2440,22 +1851,12 @@ export default function Contact() {
       <div className={`overlay${outcomeSheet ? ' open' : ''}`}>
         <div className="sheet">
           <div className="sheet-handle" />
-          <div
-            style={{
-              fontSize: '.7rem',
-              fontWeight: 700,
-              color: 'var(--text-muted)',
-              textTransform: 'uppercase',
-              textAlign: 'center',
-              marginBottom: 14,
-            }}
-          >
+          <div style={{ fontSize: '.7rem', fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', textAlign: 'center', marginBottom: 14 }}>
             Log Outcome
           </div>
           {OUTCOMES.map((o) => (
             <button
               key={o.key}
-              type="button"
               onClick={() => logOutcome(o.key)}
               style={{
                 width: '100%',
@@ -2482,12 +1883,7 @@ export default function Contact() {
               </span>
             </button>
           ))}
-          <button
-            type="button"
-            className="btn btn-ghost"
-            style={{ width: '100%' }}
-            onClick={() => setOutcomeSheet(false)}
-          >
+          <button className="btn btn-ghost" style={{ width: '100%' }} onClick={() => setOutcomeSheet(false)}>
             Cancel
           </button>
         </div>
@@ -2496,15 +1892,7 @@ export default function Contact() {
       <div className={`overlay${sloaneRelay ? ' open' : ''}`}>
         <div className="sheet">
           <div className="sheet-handle" />
-          <div
-            style={{
-              fontSize: '.7rem',
-              fontWeight: 700,
-              color: 'var(--accent-green)',
-              textTransform: 'uppercase',
-              marginBottom: 12,
-            }}
-          >
+          <div style={{ fontSize: '.7rem', fontWeight: 700, color: 'var(--accent-green)', textTransform: 'uppercase', marginBottom: 12 }}>
             Log for Sloane
           </div>
           <textarea
@@ -2516,7 +1904,6 @@ export default function Contact() {
             autoFocus
           />
           <button
-            type="button"
             className="btn btn-outline-green"
             style={{ marginBottom: 8 }}
             onClick={submitRelay}
@@ -2524,12 +1911,7 @@ export default function Contact() {
           >
             Send to Sloane
           </button>
-          <button
-            type="button"
-            className="btn btn-ghost"
-            style={{ width: '100%' }}
-            onClick={() => setSloaneRelay(false)}
-          >
+          <button className="btn btn-ghost" style={{ width: '100%' }} onClick={() => setSloaneRelay(false)}>
             Cancel
           </button>
         </div>
@@ -2538,15 +1920,7 @@ export default function Contact() {
       <div className={`overlay${addPipeSheet ? ' open' : ''}`}>
         <div className="sheet">
           <div className="sheet-handle" />
-          <div
-            style={{
-              fontSize: '.7rem',
-              fontWeight: 700,
-              color: 'var(--accent-silver)',
-              textTransform: 'uppercase',
-              marginBottom: 14,
-            }}
-          >
+          <div style={{ fontSize: '.7rem', fontWeight: 700, color: 'var(--accent-silver)', textTransform: 'uppercase', marginBottom: 14 }}>
             Add Pipeline Track
           </div>
           <div className="input-group">
@@ -2554,14 +1928,7 @@ export default function Contact() {
             <select
               className="hud-in"
               value={newPipe.entity}
-              onChange={(e) =>
-                setNewPipe((p) => ({
-                  ...p,
-                  entity: e.target.value,
-                  pitch_type:
-                    e.target.value === 'NFINITY' ? 'studio_booking' : 'brand_campaign',
-                }))
-              }
+              onChange={(e) => setNewPipe((p) => ({ ...p, entity: e.target.value, pitch_type: 'brand_campaign' }))}
             >
               <option value="NMC">NMC — Creative Services</option>
               <option value="NFINITY">Nfinity — Studios</option>
@@ -2581,20 +1948,10 @@ export default function Contact() {
               ))}
             </select>
           </div>
-          <button
-            type="button"
-            className="btn btn-outline-green"
-            style={{ marginBottom: 8 }}
-            onClick={addPipeline}
-          >
+          <button className="btn btn-outline-green" style={{ marginBottom: 8 }} onClick={addPipeline}>
             Add Pipeline Track
           </button>
-          <button
-            type="button"
-            className="btn btn-ghost"
-            style={{ width: '100%' }}
-            onClick={() => setAddPipeSheet(false)}
-          >
+          <button className="btn btn-ghost" style={{ width: '100%' }} onClick={() => setAddPipeSheet(false)}>
             Cancel
           </button>
         </div>
